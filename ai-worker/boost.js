@@ -896,6 +896,43 @@ async function teeExtend(b, env, ip) {
   return { ok: true, url: "data:" + mime + ";base64," + b64, provider: "xai", engine: "Grok Imagine (xAI) · " + IMAGE_PROVIDERS.xai.model + " · edit (outpaint)",
     cost: { est_usd: Math.round((usd + (sc.usd || 0)) * 1e4) / 1e4, today_usd: tot.usd, cap_usd: caps(env).day_usd } };
 }
+// T-Shirt Studio "Venice AI Upscale" (v20261114a): the PAID server-side path to real 300 PPI when the free on-device ESRGAN can't run
+// (or is too slow) on the device. Venice /image/upscale ("upscaler", Nov 2026 pricing: $0.02 per 2x, $0.08 per 4x; output must stay
+// <= 16,777,216 px, input file < 25 MB). The page splits a big photo into a few overlapping parts (each <= 4.19 MP for 2x), sends
+// them one by one as JPEG and stitches the results; every part is one $0.02 call, counted in the same daily $ cap as all media.
+// The whole photo is screened once (part 0, small preview) for minors / public figures like every reference path.
+// Success = the PNG bytes streamed straight through (no base64 bloat) with X-Cost-USD / X-Today-USD / X-Cap-USD headers.
+const UP_DATA_RE = /^data:image\/(?:jpeg|jpg|png);base64,/;
+async function teeUpscale(b, env, ip, ch) {
+  const err = (code, error, extra) => J(Object.assign({ ok: false, code, error }, extra || {}), 200, ch);
+  if (!env.VENICE_API_KEY) return err("needs_key", "Venice AI Upscale needs the worker secret VENICE_API_KEY.");
+  const img = String(b.image || ""), scale = b.scale === 4 ? 4 : 2, usd = scale === 4 ? 0.08 : 0.02;
+  if (!UP_DATA_RE.test(img) || img.length > 12e6) return err("bad_image", "The image part must be a JPG/PNG under ~9 MB.");
+  const w = +b.w || 0, h = +b.h || 0;
+  if (w && h && (w * h < 65536 || w * h * scale * scale > 16777216)) return err("bad_size", "Image part is " + w + " x " + h + " px; Venice needs >= 65,536 px and <= 16.7 MP after " + scale + "x.");
+  if (!(+b.part > 0)) { // screen the whole photo once (first part), same rule as every reference photo
+    const pv = String(b.preview || "");
+    if (!(REF_DATA_RE.test(pv) && pv.length <= REF_MAX)) return err("bad_ref", "Missing the small preview used for the safety check.");
+    const sc = await refScreen(env, pv); if (sc.err) return err(sc.refused, sc.err, { filter: true });
+  }
+  const capErr = await capCheck(env, ip, "image", usd); if (capErr) return err("capped", capErr);
+  let r;
+  try {
+    r = await fetch("https://api.venice.ai/api/v1/image/upscale", { method: "POST", headers: { Authorization: "Bearer " + env.VENICE_API_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ image: img.slice(img.indexOf(",") + 1), scale, creativity: 0.01 }) });
+  } catch (e) { return err("unreachable", "Venice unreachable"); }
+  const ct = r.headers.get("Content-Type") || "";
+  if (!r.ok || !/^image\//.test(ct)) {
+    const t = await r.text().catch(() => ""); let why = "Venice upscale " + r.status;
+    try { const j = JSON.parse(t); why += ": " + String(j.error || j.message || "").slice(0, 200); } catch (e) { if (t) why += ": " + t.slice(0, 200); }
+    console.log(JSON.stringify({ action: "tee_upscale", ok: false, why }));
+    return err(r.status === 422 ? "moderated" : r.status === 402 ? "no_credit" : "error", why, { filter: r.status === 422 });
+  }
+  const tot = await capAdd(env, ip, "image", usd);
+  console.log(JSON.stringify({ action: "tee_upscale", ok: true, scale, w, h, part: +b.part || 0, parts: +b.parts || 1, usd, today: tot.usd }));
+  return new Response(r.body, { status: 200, headers: Object.assign({ "Content-Type": ct, "Cache-Control": "no-store", "X-Cost-USD": String(usd), "X-Today-USD": String(tot.usd), "X-Cap-USD": String(caps(env).day_usd),
+    "X-Engine": "Venice upscaler " + scale + "x", "Access-Control-Expose-Headers": "X-Cost-USD, X-Today-USD, X-Cap-USD, X-Engine" }, ch) });
+}
 // "Send to Grok app": fetch a result image server-side so the page can hand it to the iOS share sheet (xAI's image host sends no CORS headers).
 // Only our own result hosts, images only, <= 12 MB.
 const IMG_HOSTS = /^(?:imgen\.x\.ai|image\.pollinations\.ai|gen\.pollinations\.ai|(?:[a-z0-9-]+\.)?fal\.media)$/; // + fal.media (T-Shirt Studio import)
@@ -911,7 +948,7 @@ async function imgFetch(b, ch) {
     return new Response(buf, { status: 200, headers: Object.assign({ "Content-Type": ct, "Cache-Control": "no-store" }, ch) });
   } catch (e) { return J({ error: "image host unreachable" }, 502, ch); }
 }
-export const BOOST_ACTIONS = new Set(["chat", "randomize", "cleanup", "remix", "classify", "expand", "vocab", "trending", "looplab", "seeds", "tee", "remix_prompt", "hashtags", "providers", "image", "video", "video_status", "studio_render", "img_fetch", "tee_extend"]);
+export const BOOST_ACTIONS = new Set(["chat", "randomize", "cleanup", "remix", "classify", "expand", "vocab", "trending", "looplab", "seeds", "tee", "remix_prompt", "hashtags", "providers", "image", "video", "video_status", "studio_render", "img_fetch", "tee_extend", "tee_upscale"]);
 export async function boost(body, env, ch, req) {
   const a = body.action, adult = body.mode === "18+";
   const ip = (req && req.headers.get("CF-Connecting-IP")) || "anon";
@@ -921,6 +958,7 @@ export async function boost(body, env, ch, req) {
   let out;
   if (a === "studio_render") { const o = await studioRender(body, env, ip); delete o.status; return J(o, 200, ch); }
   if (a === "tee_extend") return J(await teeExtend(body, env, ip), 200, ch);
+  if (a === "tee_upscale") return teeUpscale(body, env, ip, ch);
   if (a === "image") out = await genImage(body, env, adult, ip);
   else if (a === "video") out = await genVideo(body, env, adult, ip);
   else out = await TEXT[a](body, env, adult);

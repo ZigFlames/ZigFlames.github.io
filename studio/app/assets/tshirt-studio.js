@@ -12,7 +12,7 @@
    Adults 21+ only in any AI prompt; no real-person likeness (enforced again by the worker). */
 (function () {
   "use strict";
-  var V = "20261110d";
+  var V = "20261114a";
   var DEF_EP = "https://zigflames-ai.zigflames.workers.dev";
   function endpoint() { try { var o = localStorage.getItem("pm_ai_endpoint"); if (o) return o; } catch (e) {} return window.PM_AI_ENDPOINT || DEF_EP; }
   function call(action, body, timeout) {
@@ -519,12 +519,24 @@
   function saveFit(c, l, note, extra, jpeg) {
     return toBlob(c, jpeg ? "image/jpeg" : "image/png", jpeg ? 0.95 : undefined).then(function (b) {
       if (!b) throw new Error("this device couldn't save a " + c.width + " × " + c.height + " px image");
+      return saveBlob(b, c.width, c.height, l, note, extra);
+    });
+  }
+  // v20261114a: big results (over ~16 MP, the iPhone/iPad canvas limit) are built strip by strip straight into a 300 PPI PNG — no giant canvas
+  var CANVAS_SAFE = 16e6;
+  function bigImage(W, H, drawStrip, jpeg) {
+    if (W * H <= CANVAS_SAFE) { var c = canvas(W, H), x = c.getContext("2d"); drawStrip(x, 0, H); return toBlob(c, jpeg ? "image/jpeg" : "image/png", jpeg ? 0.95 : undefined).then(function (b) { if (!b) throw new Error("this device couldn't save a " + W + " × " + H + " px image"); return b; }); }
+    return encodePNG(W, H, drawStrip, 300).then(function (r) { return r.blob; });
+  }
+  function saveBlob(b, w, h, l, note, extra) {
+    return Promise.resolve().then(function () {
+      var c = { width: w, height: h };
       var orig = A(l.orig) || A(l.asset), rec = Object.assign({ id: T().uid("art"), kind: "work", parent: l.orig, blob: b, type: b.type, w: c.width, h: c.height, name: (orig && orig.rec.name || "Artwork") + " · " + note, source: "T-Shirt Studio " + note, createdAt: Date.now() }, extra || {});
       return T().db.put("assets", rec).then(function () { return loadAsset(rec.id); }).then(function () { return rec; });
     });
   }
   function hasAlpha(img, w, h) { var s = Math.min(1, 256 / Math.max(w, h)), c = canvas(w * s, h * s), x = c.getContext("2d", { willReadFrequently: true }); x.drawImage(img, 0, 0, c.width, c.height); var d = x.getImageData(0, 0, c.width, c.height).data; for (var i = 3; i < d.length; i += 4) if (d[i] < 250) return true; return false; }
-  function busy(t) { FIT.busy = t || ""; if (els.fitBusy) els.fitBusy.textContent = FIT.busy; if (els.fitBtns) els.fitBtns.forEach(function (b) { b.disabled = !!FIT.busy; }); }
+  function busy(t) { FIT.busy = t || ""; if (els.fitBusy) { els.fitBusy.textContent = FIT.busy; if (t) seeFit(); } if (els.fitBtns) els.fitBtns.forEach(function (b) { b.disabled = !!FIT.busy; }); }
   // AI Extend: pad to the print-area shape, Grok paints the bands, original pixels kept in the middle. New layer on top; old one hidden (Undo restores).
   function aiExtend(l) {
     var a = A(l.asset); if (!a) return Promise.resolve(msg("Image still loading"));
@@ -599,48 +611,136 @@
   function smoothEnlarge(src, tw, th) { var cur = src, cw = src.width, chh = src.height; while (cw * 2 < tw) { var t = canvas(cw * 2, chh * 2), x = t.getContext("2d"); x.imageSmoothingQuality = "high"; x.drawImage(cur, 0, 0, t.width, t.height); cur = t; cw = t.width; chh = t.height; } var o = canvas(tw, th), ox = o.getContext("2d"); ox.imageSmoothingQuality = "high"; ox.drawImage(cur, 0, 0, tw, th); return o; }
   function aiUpscale(l, opt) {
     opt = opt || {};
-    var pre = l.cover && covers(l, A(l.asset)) ? (commit(), bakeCover(l)) : Promise.resolve(null);
+    if (FIT.job) { seeFit(); return Promise.resolve({ err: "already running" }); }
+    // v20261114a: instant visible feedback on every tap (before any heavy work), then the result / offer is scrolled into view
+    FIT.banner = ""; FIT.note = ""; FIT.offer = null; busy(opt.smooth ? "↗ Smooth enlarge: getting the image ready…" : "🔍 AI Upscale: getting the image ready…"); msg(opt.smooth ? "Smooth enlarge started" : "AI Upscale started", "free · on your device");
+    var pre = new Promise(function (r) { setTimeout(r, 30); }).then(function () { return l.cover && covers(l, A(l.asset)) ? (commit(), bakeCover(l)) : null; });
     return pre.then(function (baked) {
-      var q = upscaleNeed(l); if (!q) return { err: "Image still loading" };
-      if (q.need <= 1.02) { FIT.note = "AI Upscale: not needed — already " + Math.round(q.px) + " PPI at " + q.inW.toFixed(1) + " in wide (needs " + q.min + ")."; if (baked) afterChange(); else renderTab(); return { skipped: true, ppi: Math.round(q.px) }; }
+      var q = upscaleNeed(l); if (!q) { busy(""); FIT.note = "Upscale: the image is still loading — try again in a second."; renderTab(); seeFit(); return { err: "Image still loading" }; }
+      if (q.need <= 1.002) { busy(""); FIT.note = "AI Upscale: not needed — already " + Math.round(q.px) + " PPI at " + q.inW.toFixed(1) + " in wide (needs " + q.min + ")."; if (baked) afterChange(); else renderTab(); msg("Already sharp enough", Math.round(q.px) + " PPI"); seeFit(); return { skipped: true, ppi: Math.round(q.px) }; }
       var a = q.a, M = meta(a), alpha = hasAlpha(a.img, a.w, a.h), factor = q.need <= 2 ? 2 : 4, mp = a.w * a.h / 1e6, note2 = "";
-      if (factor === 4 && mp > 1.0) { factor = 2; note2 = " (4× is too heavy for a " + mp.toFixed(1) + " MP photo in a browser, so 2×)"; }
+      if (factor === 4 && mp > 2.5) { factor = 2; note2 = " (4× AI is too slow for a " + mp.toFixed(1) + " MP photo in a browser, so 2× AI)"; }
       var src = canvas(a.w, a.h); src.getContext("2d").drawImage(a.img, 0, 0);
-      var tw = Math.round(a.w * Math.min(q.need, factor)), th = Math.round(tw * a.h / a.w);
-      if (tw * th > 16e6) { var sc = Math.sqrt(16e6 / (tw * th)); tw = Math.round(tw * sc); th = Math.round(th * sc); }
-      FIT.banner = ""; FIT.offer = null;
-      var dc = deviceCheck(mp * factor * factor), t0 = Date.now();
+      // target = exactly the printer's PPI at the art's print width (max 4×), capped at 15 in × 300 PPI = 4500 px a side
+      var up = Math.min(q.need, factor), tw = Math.ceil(a.w * up - 1e-6), th = Math.ceil(a.h * up - 1e-6), cap = Math.min(1, 4500 / Math.max(tw, th), Math.sqrt(4500 * 4500 / (tw * th)));
+      if (cap < 1) { tw = Math.floor(tw * cap); th = Math.floor(th * cap); }
+      var dc = deviceCheck(tw * th / 1e6), t0 = Date.now();
       if (opt.smooth) dc = { ok: false, chosen: true, why: "you picked Smooth enlarge" };
-      if (!dc.ok && !opt.force && !opt.smooth) { // don't even start: offer the honest choice instead of a frozen tab
-        FIT.offer = { kind: dc.size ? "size" : "weak", why: dc.why }; FIT.note = "AI Upscale not started: " + dc.why + ". " + (dc.size ? "" : "It could take many minutes here. ") + "Pick ↗ Smooth enlarge (NOT AI, instant — adds no real detail)" + (dc.size ? "" : " or run the AI anyway (the page stays usable, you can Cancel)") + ".";
-        if (baked) afterChange(); else renderTab(); return { err: "not started", offered: FIT.offer.kind };
+      if (!dc.ok && !opt.force && !opt.smooth) { // don't start a run that would struggle: offer the honest choice, clearly visible
+        busy(""); FIT.offer = { kind: "weak", why: dc.why }; FIT.note = "AI Upscale not started: " + dc.why + ". It could take many minutes here. Pick: run the free AI anyway (the page stays usable, you can Cancel) · ☁ Venice AI Upscale (paid, server) · or ↗ Smooth enlarge (NOT AI, instant — makes the file " + tw + " × " + th + " px but adds no real detail).";
+        if (baked) afterChange(); else renderTab(); msg("AI Upscale needs your choice", "see Fit & print quality"); seeFit(); return { err: "not started", offered: FIT.offer.kind };
       }
-      FIT.note = "";
-      busy("AI Upscale: starting the free on-device AI model (first time ≈ 2 MB)…"); prog(0, 1, "AI Upscale " + factor + "×: starting…");
-      return (opt.smooth ? Promise.reject(Object.assign(new Error("smooth chosen"), { chosen: true })) : runUpscaleWorker(src, factor, !!opt.force).then(function (r) { r.canvas.secs = r.secs; r.canvas.backend = r.backend; return r.canvas; }))      .then(function (im) {
-        var c = canvas(tw, th), x = c.getContext("2d"); x.imageSmoothingQuality = "high"; x.drawImage(im, 0, 0, tw, th);
-        if (alpha) { var al = smoothEnlarge(src, tw, th).getContext("2d").getImageData(0, 0, tw, th).data, dd = x.getImageData(0, 0, tw, th); for (var i = 3; i < dd.data.length; i += 4) dd.data[i] = al[i]; x.putImageData(dd, 0, 0); }
-        var ux = tw / a.w;
-        return saveFit(c, l, "AI upscaled " + factor + "×", { up: "ai", upX: Math.round(((M.upX || 1) * ux) * 100) / 100, detailW: Math.min(tw, Math.round(M.detailW * ux)), edgeW: M.edgeW ? Math.round(M.edgeW * ux) : M.edgeW, fit: M.fit, upModel: "ESRGAN-slim " + factor + "× (TensorFlow.js " + (im.backend || "") + ", background worker)", upSecs: Math.round((Date.now() - t0) / 1000) }, !alpha).then(function (rec) { return { rec: rec, ai: true, factor: factor, ux: ux }; });
+      if (!opt.smooth) { busy("AI Upscale: starting the free on-device AI model (first time ≈ 2 MB)…"); prog(0, 1, "AI Upscale " + factor + "× → " + tw + " × " + th + " px: starting…"); }
+      return (opt.smooth ? Promise.reject(Object.assign(new Error("smooth chosen"), { chosen: true })) : runUpscaleWorker(src, factor, !!opt.force, tw, th))      .then(function (im) {
+        busy("AI Upscale: saving the " + im.w + " × " + im.h + " px result…");
+        var px = new Uint8ClampedArray(im.buf), ux = im.w / a.w;
+        return bigImage(im.w, im.h, function (x, y0, hh) { x.putImageData(new ImageData(px.subarray(y0 * im.w * 4, (y0 + hh) * im.w * 4), im.w, hh), 0, 0); }, !alpha).then(function (b) {
+          return saveBlob(b, im.w, im.h, l, "AI upscaled " + factor + "×", { up: "ai", upX: Math.round(((M.upX || 1) * ux) * 100) / 100, detailW: Math.min(im.w, Math.round(M.detailW * ux)), edgeW: M.edgeW ? Math.round(M.edgeW * ux) : M.edgeW, fit: M.fit, upModel: "ESRGAN-slim " + factor + "× (TensorFlow.js " + (im.backend || "") + ", background worker)", upSecs: Math.round((Date.now() - t0) / 1000) });
+        }).then(function (rec) { return { rec: rec, ai: true, factor: factor, ux: ux }; });
       }, function (e) {
         if (e && /cancelled/.test(e.message || "")) throw new Error("cancelled — nothing changed");
-        if (e && e.slow) { FIT.offer = { kind: "slow", sec: e.slow.sec, backend: e.slow.backend }; FIT.note = "AI Upscale paused before it got long: this device would need about " + fmtS(e.slow.sec) + " (" + (e.slow.gpu ? "on its GPU" : e.slow.backend === "webgl" ? "software WebGL, no real GPU" : "no GPU — " + e.slow.backend) + "). Pick ↗ Smooth enlarge (NOT AI, instant) or run the AI anyway — the page stays usable and you can Cancel."; throw Object.assign(new Error("offered"), { quiet: true }); }
-        if (e && e.stalled) { FIT.offer = { kind: "stalled" }; FIT.note = "AI Upscale stopped: " + e.message + ". Nothing was changed. Try ↗ Smooth enlarge (NOT AI, instant) instead."; throw Object.assign(new Error("offered"), { quiet: true }); }
-        // honest fallback: plain resample, never counted as real detail
-        busy("AI model unavailable — smooth enlarge (not AI)…");
-        var c = smoothEnlarge(src, tw, th), ux = tw / a.w;
-        return saveFit(c, l, "smooth enlarged (not AI)", { up: "smooth", upX: Math.round(((M.upX || 1) * ux) * 100) / 100, detailW: M.detailW, edgeW: M.edgeW, fit: M.fit }, !alpha).then(function (rec) {
-          FIT.banner = e && e.chosen ? "↗ Smooth enlarge — NOT AI (you chose it): it only makes the file bigger and adds no real detail, so the print checks still judge the original sharpness." : "🛡 The AI upscaler couldn't run here (" + String(e && e.message || e).slice(0, 120) + "). Did a Smooth enlarge instead — NOT AI: it only makes the file bigger, it adds no real detail, so the print checks still judge the original sharpness.";
+        if (e && e.slow) { FIT.offer = { kind: "slow", sec: e.slow.sec, backend: e.slow.backend }; FIT.note = "AI Upscale paused before it got long: this device would need about " + fmtS(e.slow.sec) + " (" + (e.slow.gpu ? "on its GPU" : e.slow.backend === "webgl" ? "software WebGL, no real GPU" : "no GPU — " + e.slow.backend) + "). Pick: run the free AI anyway (the page stays usable, you can Cancel) · ☁ Venice AI Upscale (paid, done in under a minute) · or ↗ Smooth enlarge (NOT AI, instant)."; throw Object.assign(new Error("offered"), { quiet: true }); }
+        if (e && e.stalled) { FIT.offer = { kind: "stalled" }; FIT.note = "AI Upscale stopped: " + e.message + ". Nothing was changed. Try ☁ Venice AI Upscale (paid, real AI detail) or ↗ Smooth enlarge (NOT AI, instant) instead."; throw Object.assign(new Error("offered"), { quiet: true }); }
+        if (!(e && e.chosen)) { FIT.offer = { kind: "failed" }; FIT.note = "The free on-device AI upscaler couldn't run on this device (" + String(e && e.message || e).slice(0, 140) + "). Nothing was changed. Pick ☁ Venice AI Upscale (paid, real AI detail → " + q.min + " PPI) or ↗ Smooth enlarge (NOT AI, instant)."; throw Object.assign(new Error("offered"), { quiet: true }); }
+        // honest fallback: high-quality smooth resample (the browser's best interpolation), never counted as real detail
+        busy((e && e.chosen ? "↗ Smooth enlarge" : "AI model unavailable — smooth enlarge") + " (NOT AI) → " + tw + " × " + th + " px…");
+        var ux = tw / a.w;
+        return bigImage(tw, th, function (x, y0) { x.imageSmoothingEnabled = true; x.imageSmoothingQuality = "high"; x.drawImage(src, 0, -y0, tw, th); }, !alpha).then(function (b) {
+          return saveBlob(b, tw, th, l, "smooth enlarged (not AI)", { up: "smooth", upX: Math.round(((M.upX || 1) * ux) * 100) / 100, detailW: M.detailW, edgeW: M.edgeW, fit: M.fit });
+        }).then(function (rec) {
+          FIT.banner = e && e.chosen ? "↗ Smooth enlarge — NOT AI (you chose it): the file is now " + tw + " × " + th + " px, but it adds no real detail, so the print checks still judge the original sharpness." : "🛡 The AI upscaler couldn't run here (" + String(e && e.message || e).slice(0, 120) + "). Did a high-quality Smooth enlarge instead — NOT AI: the file is now " + tw + " × " + th + " px, but it adds no real detail, so the print checks still judge the original sharpness.";
           return { rec: rec, ai: false, factor: ux, ux: ux };
         });
       }).then(function (r) {
         busy(""); FIT.prog = null; if (!baked) commit(); l.asset = r.rec.id; var q2 = upscaleNeed(l), dppi = Math.round(r.rec.detailW / q2.inW);
-        FIT.note = (r.ai ? "AI Upscale (ESRGAN " + r.factor + "×, free, on your device" + (r.rec.upSecs ? ", " + r.rec.upSecs + " s" : "") + ")" + note2 + ": " + a.w + " × " + a.h + " → " + r.rec.w + " × " + r.rec.h + " px = " + Math.round(q2.px) + " PPI at " + q2.inW.toFixed(1) + " in wide."
-          : "Smooth enlarge (NOT AI): " + a.w + " × " + a.h + " → " + r.rec.w + " × " + r.rec.h + " px, but real detail stays ≈ " + dppi + " PPI.") +
+        FIT.note = (r.ai ? "✅ AI Upscale (ESRGAN " + r.factor + "×, free, on your device" + (r.rec.upSecs ? ", " + r.rec.upSecs + " s" : "") + ")" + note2 + ": " + a.w + " × " + a.h + " → " + r.rec.w + " × " + r.rec.h + " px = " + Math.floor(q2.px + 1e-6) + " PPI at " + q2.inW.toFixed(1) + " in wide."
+          : "Smooth enlarge (NOT AI): " + a.w + " × " + a.h + " → " + r.rec.w + " × " + r.rec.h + " px = " + Math.floor(q2.px + 1e-6) + " PPI file at " + q2.inW.toFixed(1) + " in wide, but real detail stays ≈ " + dppi + " PPI.") +
           (r.ai && q2.px < q.min - 0.5 ? " Still under " + q.min + " PPI — the most AI can honestly do here; print smaller (≤ " + (r.rec.w / q.min).toFixed(1) + " in wide) for full sharpness." : "") + (r.ai ? " AI-made detail: zoom in and check faces and text." : "") + (baked ? " (Crop locked in first so only the printed part was upscaled — Undo to reposition.)" : "");
-        afterChange(); msg(r.ai ? "AI Upscale done" : "Smooth enlarge (not AI)", "free · $0"); return r;
+        afterChange(); msg(r.ai ? "AI Upscale done" : "Smooth enlarge (not AI)", "free · $0"); seeFit(); return r;
       });
-    }).catch(function (e) { busy(""); FIT.prog = null; FIT.job = null; if (!(e && e.quiet)) FIT.banner = "Upscale stopped: " + (e && e.message || e); renderTab(); return { err: String(e && e.message || e), offered: FIT.offer && FIT.offer.kind }; });
+    }).catch(function (e) { busy(""); FIT.prog = null; FIT.job = null; if (!(e && e.quiet)) FIT.banner = "Upscale stopped: " + (e && e.message || e); else msg("AI Upscale needs your choice", "see Fit & print quality"); renderTab(); seeFit(); return { err: String(e && e.message || e), offered: FIT.offer && FIT.offer.kind }; });
+  }
+  // v20261114a: always bring the fit status / progress / note into view after a tap, so the result of pressing Upscale is never off-screen
+  var seeT = 0;
+  function seeFit() { clearTimeout(seeT); seeT = setTimeout(function () { var e = els.fitBox && els.fitBox.isConnected ? els.fitBox.querySelector("[data-pm=tee-up-job],[data-pm=tee-up-offer],[data-pm=tee-fit-banner],[data-pm=tee-fit-note]") || els.fitBusy : null; if (!e || !e.isConnected || !e.scrollIntoView) return; try { e.scrollIntoView({ block: "nearest", behavior: "smooth" }); } catch (x) { e.scrollIntoView(false); } }, 60); }
+  // ---- ☁ Venice AI Upscale (v20261114a): PAID server-side AI (Venice "upscaler", $0.02 per part at 2×, $0.08 at 4×, daily $ cap on the
+  // worker) — the path to real 300 PPI when the free on-device AI can't run or is too slow. Big photos go up in a few overlapping strips
+  // (Venice's output limit is 16.7 MP per call); the page stitches them and resamples to exactly the target PPI. Counted as AI detail.
+  function venicePlan(l) {
+    var q = upscaleNeed(l); if (!q || q.need <= 1.002) return null;
+    var a = q.a, scale = q.need <= 2 || a.w * a.h > 2.5e6 ? 2 : 4, maxPx = Math.floor(16777216 / (scale * scale) * 0.97), OV = 32;
+    var up = Math.min(q.need, scale), tw = Math.ceil(a.w * up - 1e-6), th = Math.ceil(a.h * up - 1e-6), cap = Math.min(1, 4500 / Math.max(tw, th), Math.sqrt(4500 * 4500 / (tw * th)));
+    if (cap < 1) { tw = Math.floor(tw * cap); th = Math.floor(th * cap); }
+    var rowsMax = Math.floor(maxPx / a.w); if (rowsMax < 2 * OV + 64) return { q: q, err: "this photo is too wide for the Venice upscaler (" + a.w + " px)" };
+    var n = a.w * a.h <= maxPx ? 1 : Math.ceil(a.h / (rowsMax - 2 * OV)), core = Math.ceil(a.h / n), parts = [];
+    for (var i = 0; i < n; i++) { var y0 = i * core, y1 = Math.min(a.h, y0 + core), p0 = Math.max(0, y0 - OV), p1 = Math.min(a.h, y1 + OV); if (p1 - p0 < Math.ceil(65536 / a.w)) p0 = Math.max(0, p1 - Math.ceil(65536 / a.w)); parts.push({ y0: y0, y1: y1, p0: p0, p1: p1 }); }
+    return { q: q, scale: scale, tw: tw, th: th, parts: parts, usd: Math.round(parts.length * (scale === 4 ? 0.08 : 0.02) * 100) / 100 };
+  }
+  function blobUrl(b) { return new Promise(function (res, rej) { var f = new FileReader(); f.onload = function () { res(f.result); }; f.onerror = function () { rej(new Error("couldn't read the image")); }; f.readAsDataURL(b); }); }
+  function veniceUpscale(l) {
+    if (FIT.job) { seeFit(); return Promise.resolve({ err: "already running" }); }
+    FIT.banner = ""; FIT.note = ""; FIT.offer = null; busy("☁ Venice AI Upscale: getting the image ready…"); msg("Venice AI Upscale started", "paid · server");
+    var pre = new Promise(function (r) { setTimeout(r, 30); }).then(function () { return l.cover && covers(l, A(l.asset)) ? (commit(), bakeCover(l)) : null; });
+    var ctl = window.AbortController ? new AbortController() : null, stop = false, t0 = Date.now(), spent = 0, today = 0, capUsd = 0;
+    return pre.then(function (baked) {
+      var P = venicePlan(l); if (!P) { busy(""); FIT.note = "Venice AI Upscale: not needed — already sharp enough at this print size."; renderTab(); seeFit(); return { skipped: true }; }
+      if (P.err) throw new Error(P.err);
+      var a = P.q.a, M = meta(a), alpha = hasAlpha(a.img, a.w, a.h), n = P.parts.length, imgs = [];
+      var src = canvas(a.w, a.h); src.getContext("2d").drawImage(a.img, 0, 0);
+      var pv = canvas(Math.round(a.w * Math.min(1, 640 / Math.max(a.w, a.h))), Math.round(a.h * Math.min(1, 640 / Math.max(a.w, a.h)))), pvx = pv.getContext("2d"); pvx.fillStyle = "#808080"; pvx.fillRect(0, 0, pv.width, pv.height); pvx.drawImage(src, 0, 0, pv.width, pv.height);
+      FIT.job = { venice: true, cancel: function () { stop = true; try { ctl && ctl.abort(); } catch (e) {} prog(FIT.prog ? FIT.prog.done : 0, FIT.prog ? FIT.prog.total : 1, "Cancelling…"); } };
+      prog(0, n, "☁ Venice AI Upscale " + P.scale + "×: sending part 1 / " + n + " (≈ $" + P.usd.toFixed(2) + " total)…"); renderTab(); seeFit();
+      var chain = toBlob(pv, "image/jpeg", 0.8).then(blobUrl).then(function (pvu) {
+        var step = Promise.resolve();
+        P.parts.forEach(function (pt, i) {
+          step = step.then(function () {
+            if (stop) throw new Error("cancelled");
+            var c = canvas(a.w, pt.p1 - pt.p0), x = c.getContext("2d"); x.fillStyle = "#808080"; x.fillRect(0, 0, c.width, c.height); x.drawImage(src, 0, -pt.p0);
+            return toBlob(c, "image/jpeg", 0.93).then(blobUrl).then(function (u) {
+              prog(i, n, "☁ Venice AI Upscale " + P.scale + "×: part " + (i + 1) + " / " + n + " on Venice's servers (≈ 5-20 s each)…");
+              return fetch(endpoint(), { method: "POST", headers: { "Content-Type": "application/json" }, signal: ctl ? ctl.signal : undefined,
+                body: JSON.stringify({ action: "tee_upscale", image: u, preview: i === 0 ? pvu : undefined, scale: P.scale, w: a.w, h: pt.p1 - pt.p0, part: i, parts: n }) });
+            }).then(function (r) {
+              var ct = r.headers.get("Content-Type") || "";
+              if (!/^image\//.test(ct)) return r.json().catch(function () { return {}; }).then(function (j) { throw new Error((j && j.error) || "Venice upscale failed (" + r.status + ")"); });
+              spent += parseFloat(r.headers.get("X-Cost-USD") || "0") || 0; today = parseFloat(r.headers.get("X-Today-USD") || "0") || today; capUsd = parseFloat(r.headers.get("X-Cap-USD") || "0") || capUsd;
+              return r.blob();
+            }).then(function (b) {
+              return new Promise(function (res, rej) { var im = new Image(), ou = URL.createObjectURL(b); im.onload = function () { res(im); }; im.onerror = function () { URL.revokeObjectURL(ou); rej(new Error("couldn't open Venice's result")); }; im.src = ou; im._u = ou; });
+            }).then(function (im) { imgs[i] = im; prog(i + 1, n, "☁ Venice AI Upscale " + P.scale + "×: part " + (i + 1) + " / " + n + " done · $" + spent.toFixed(2) + " so far"); });
+          });
+        });
+        return step;
+      }).then(function () {
+        if (stop) throw new Error("cancelled");
+        FIT.job = null; busy("☁ Venice AI Upscale: stitching " + P.tw + " × " + P.th + " px…");
+        var k = P.th / a.h;
+        return bigImage(P.tw, P.th, function (x, y0, hh) {
+          x.imageSmoothingEnabled = true; x.imageSmoothingQuality = "high";
+          P.parts.forEach(function (pt, i) {
+            var dy0 = Math.round(pt.y0 * k), dy1 = Math.round(pt.y1 * k); if (dy1 <= y0 || dy0 >= y0 + hh) return;
+            var im = imgs[i], sv = im.naturalHeight / (pt.p1 - pt.p0);
+            x.drawImage(im, 0, (pt.y0 - pt.p0) * sv, im.naturalWidth, (pt.y1 - pt.y0) * sv, 0, dy0 - y0, P.tw, dy1 - dy0);
+          });
+          if (alpha) { x.globalCompositeOperation = "destination-in"; x.drawImage(src, 0, -y0, P.tw, P.th); x.globalCompositeOperation = "source-over"; }
+        }, !alpha).then(function (b) {
+          imgs.forEach(function (im) { try { URL.revokeObjectURL(im._u); } catch (e) {} });
+          var ux = P.tw / a.w;
+          return saveBlob(b, P.tw, P.th, l, "AI upscaled (Venice " + P.scale + "×)", { up: "ai", upX: Math.round(((M.upX || 1) * ux) * 100) / 100, detailW: Math.min(P.tw, Math.round(M.detailW * ux)), edgeW: M.edgeW ? Math.round(M.edgeW * ux) : M.edgeW, fit: M.fit, upModel: "Venice upscaler " + P.scale + "× (server, " + n + " part" + (n > 1 ? "s" : "") + ", $" + spent.toFixed(2) + ")", upSecs: Math.round((Date.now() - t0) / 1000), upUsd: spent });
+        }).then(function (rec) {
+          busy(""); FIT.prog = null; if (!baked) commit(); l.asset = rec.id; var q2 = upscaleNeed(l);
+          FIT.note = "✅ Venice AI Upscale (" + P.scale + "×, server, $" + spent.toFixed(2) + " for " + n + " part" + (n > 1 ? "s" : "") + ", " + rec.upSecs + " s): " + a.w + " × " + a.h + " → " + rec.w + " × " + rec.h + " px = " + Math.floor(q2.px + 1e-6) + " PPI at " + q2.inW.toFixed(1) + " in wide." +
+            (q2.px < P.q.min - 0.5 ? " Still under " + P.q.min + " PPI — 4× is the honest limit; print smaller (≤ " + (rec.w / P.q.min).toFixed(1) + " in wide) for full sharpness." : "") + " AI-made detail: zoom in and check faces and text." + (today ? " Today's AI media spend: $" + today.toFixed(2) + (capUsd ? " of $" + capUsd.toFixed(2) + " cap" : "") + "." : "") + (baked ? " (Crop locked in first so only the printed part was upscaled — Undo to reposition.)" : "");
+          afterChange(); msg("Venice AI Upscale done", "$" + spent.toFixed(2)); seeFit(); return { rec: rec, usd: spent };
+        });
+      });
+      return chain;
+    }).catch(function (e) {
+      FIT.job = null; busy(""); FIT.prog = null; var m = String(e && e.message || e), c = /abort|cancel/i.test(m);
+      FIT.banner = c ? "Venice AI Upscale cancelled — nothing changed" + (spent ? " (already spent $" + spent.toFixed(2) + ")" : "") + "." : "☁ Venice AI Upscale didn't finish: " + m.slice(0, 200) + ". Nothing was changed" + (spent ? " (spent $" + spent.toFixed(2) + ")" : "") + ". You can still use the free on-device AI or ↗ Smooth enlarge (NOT AI).";
+      if (!c) FIT.offer = FIT.offer || { kind: "failed" };
+      renderTab(); seeFit(); return { err: m };
+    });
   }
   function fmtS(sec) { return sec >= 90 ? Math.round(sec / 60) + " min" : Math.max(1, Math.round(sec)) + " s"; }
   function deviceCheck(mpOut) {
@@ -649,7 +749,7 @@
     if (!window.Worker) why.push("this browser can't run the AI in the background");
     if (!gl && cores < 4) why.push("no graphics acceleration and only " + cores + " CPU cores");
     if (mem < 2) why.push("only " + mem + " GB of memory");
-    if (mpOut > 16.5) { size = true; why.push("the result would be " + Math.round(mpOut) + " MP — over the safe size for in-browser AI (16 MP)"); }
+    if (mpOut > 20.5) { size = true; why.push("the result would be " + Math.round(mpOut) + " MP — over the 15 × 15 in at 300 PPI maximum"); }
     return { ok: !why.length, why: why.join(", "), size: size, gl: gl };
   }
   function prog(done, total, label) {
@@ -657,7 +757,7 @@
     if (els.fitProg) { els.fitProg.max = total; els.fitProg.value = done; els.fitProg.style.display = ""; }
     if (els.fitBusy) els.fitBusy.textContent = label;
   }
-  function runUpscaleWorker(src, factor, force) {
+  function runUpscaleWorker(src, factor, force, tw, th) {
     var id = src.getContext("2d").getImageData(0, 0, src.width, src.height), wk;
     try { wk = new Worker(UPW + "tee-upscale-worker.js?v=" + V); } catch (e) { return Promise.reject(new Error("couldn't start the background AI worker")); }
     return new Promise(function (res, rej) {
@@ -672,12 +772,12 @@
         else if (m.type === "model") { phase = "run"; prog(0, 1, "AI Upscale " + factor + "×: first tile…"); }
         else if (m.type === "est") { msTile = m.msPerTile; if (!force && (m.sec > UP_MAX_SEC || (FIT.backend && !FIT.backend.gpu && m.sec > 90))) { try { wk.postMessage({ cmd: "cancel" }); } catch (e) {} fin(Object.assign(new Error("slow"), { slow: { sec: m.sec, backend: FIT.backend && FIT.backend.name, gpu: !!(FIT.backend && FIT.backend.gpu) } })); } }
         else if (m.type === "progress") prog(m.done, m.total, "AI Upscale " + factor + "× (ESRGAN on your device · " + (FIT.backend ? FIT.backend.name : "") + "): tile " + m.done + " / " + m.total + (m.done < m.total && m.left ? " · ≈ " + fmtS(m.left) + " left" : "") + " — the page stays usable");
-        else if (m.type === "done") { var c = canvas(m.w, m.h); c.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(m.buf), m.w, m.h), 0, 0); fin(null, { canvas: c, secs: m.secs, backend: m.backend }); }
+        else if (m.type === "done") fin(null, { buf: m.buf, w: m.w, h: m.h, secs: m.secs, backend: m.backend });
         else if (m.type === "error") fin(new Error(m.cancelled ? "cancelled" : m.error));
       };
       wk.onerror = function (e) { fin(new Error("the background AI worker failed (" + (e && e.message || "error") + ")")); };
       setTimeout(function () { if (!finished) renderTab(); }, 0); // show the progress bar + Cancel
-      wk.postMessage({ cmd: "run", w: id.width, h: id.height, buf: id.data.buffer, factor: factor, patch: 128, pad: 8 }, [id.data.buffer]);
+      wk.postMessage({ cmd: "run", w: id.width, h: id.height, buf: id.data.buffer, factor: factor, patch: 128, pad: 8, tw: tw, th: th }, [id.data.buffer]);
     });
   }
   function smartFit(l) {
@@ -730,12 +830,16 @@
     els.fitProg = null;
     if (FIT.job) { els.fitProg = h("progress", { "data-pm": "tee-up-progress", max: String(FIT.prog ? FIT.prog.total : 1), value: String(FIT.prog ? FIT.prog.done : 0), style: "width:100%;height:14px" });
       var cb = btn("✕ Cancel upscale", function () { if (FIT.job) FIT.job.cancel(); }, "sm"); cb.setAttribute("data-pm", "tee-up-cancel"); cb.disabled = false;
-      return h("div", { "data-pm": "tee-up-job" }, [els.fitProg, h("div", { cls: "row" }, [cb])]); }
+      var vp0 = !FIT.job.venice && L() && venicePlan(L()), sw = vp0 && !vp0.err ? btn("☁ Too slow? Switch to Venice AI · ≈ $" + vp0.usd.toFixed(2), function () { var j = FIT.job; if (j) j.cancel(); setTimeout(function () { var w = setInterval(function () { if (!FIT.job) { clearInterval(w); veniceUpscale(L()); } }, 200); }, 50); }, "sm", "Stops the free on-device AI and runs Venice's AI upscaler on the server instead (paid, counted in the daily cap).") : null;
+      if (sw) { sw.setAttribute("data-pm", "tee-up-venice-switch"); sw.disabled = false; }
+      return h("div", { "data-pm": "tee-up-job" }, [els.fitProg, h("div", { cls: "row" }, [cb, sw])]); }
     var o = FIT.offer; if (!o) return null;
     var smooth = btn("↗ Smooth enlarge instead · NOT AI, instant", function () { aiUpscale(L(), { smooth: true }); }, "sm", "Plain resize: makes the file bigger, adds no real detail (the print checks still judge the original sharpness)"); smooth.setAttribute("data-pm", "tee-up-smooth");
     if (o.kind === "upscale") { var go = btn("🔍 Upscale now (free, may take a minute)", function () { aiUpscale(L()); }, "go"); go.setAttribute("data-pm", "tee-up-now"); return h("div", { cls: "row", "data-pm": "tee-up-offer" }, [go, smooth]); }
-    var any = o.kind === "size" ? null : btn("Run AI anyway" + (o.sec ? " (≈ " + fmtS(o.sec) + ", page stays usable)" : " (page stays usable)"), function () { aiUpscale(L(), { force: true }); }, "sm"); if (any) any.setAttribute("data-pm", "tee-up-force");
-    return h("div", { cls: "row", "data-pm": "tee-up-offer" }, [smooth, any]);
+    var any = o.kind === "size" || o.kind === "failed" ? null : btn("Run free AI anyway" + (o.sec ? " (≈ " + fmtS(o.sec) + ", page stays usable)" : " (page stays usable)"), function () { aiUpscale(L(), { force: true }); }, "sm"); if (any) any.setAttribute("data-pm", "tee-up-force");
+    var vp = L() && venicePlan(L()), ven = vp && !vp.err ? btn("☁ Venice AI Upscale → " + vp.q.min + " PPI · ≈ $" + vp.usd.toFixed(2) + " (" + vp.parts.length + " part" + (vp.parts.length > 1 ? "s" : "") + ", server)", function () { veniceUpscale(L()); }, "gold", "Real AI upscale on Venice's servers (the 'upscaler' model, $" + (vp.scale === 4 ? "0.08" : "0.02") + " per part, counted in the site's daily AI budget). Use it when this device is too slow for the free on-device AI.") : null;
+    if (ven) ven.setAttribute("data-pm", "tee-up-venice");
+    return h("div", { cls: "row", "data-pm": "tee-up-offer" }, [any, ven, smooth]);
   }
   function fitPanel(l) {
     var sizes = [[12, 14, "12 × 14 (full front)"], [15, 15, "15 × 15 (max)"], [11, 14, "11 × 14"], [10, 12, "10 × 12"], [10, 10, "10 × 10"], [4, 4, "4 × 4 (chest)"]], cur = D.printW + "x" + D.printH;
@@ -1275,5 +1379,5 @@
     if (el) el.replaceChildren(); els = {}; root = null;
   }
   window.PMTeeStudio = { mount: mount, unmount: unmount, version: V, _analyze: function () { return analyze(); }, _exportDTF: function () { return exportDTF(); }, _exportMockup: function () { return exportMockup(); },
-    _runBg: function (o) { return runBg(o); }, _fit: { smart: function () { return smartFit(L()); }, crop: function () { return cropToFill(L()); }, extend: function () { return aiExtend(L()); }, upscale: function () { return aiUpscale(L()); }, ppi: function () { return ppiText(); }, plan: function () { var a = A(L().asset); return cropPlan(a, L().flip); } }, _tab: function (t) { tab = t; renderTab(); }, _encode: encodePNG };
+    _runBg: function (o) { return runBg(o); }, _fit: { venice: function () { return veniceUpscale(L()); }, smart: function () { return smartFit(L()); }, crop: function () { return cropToFill(L()); }, extend: function () { return aiExtend(L()); }, upscale: function () { return aiUpscale(L()); }, ppi: function () { return ppiText(); }, plan: function () { var a = A(L().asset); return cropPlan(a, L().flip); } }, _tab: function (t) { tab = t; renderTab(); }, _encode: encodePNG };
 })();
