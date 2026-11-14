@@ -948,7 +948,57 @@ async function imgFetch(b, ch) {
     return new Response(buf, { status: 200, headers: Object.assign({ "Content-Type": ct, "Cache-Control": "no-store" }, ch) });
   } catch (e) { return J({ error: "image host unreachable" }, 502, ch); }
 }
-export const BOOST_ACTIONS = new Set(["chat", "randomize", "cleanup", "remix", "classify", "expand", "vocab", "trending", "looplab", "seeds", "tee", "remix_prompt", "hashtags", "providers", "image", "video", "video_status", "studio_render", "img_fetch", "tee_extend", "tee_upscale"]);
+// T-Shirt Studio 🪄 Smart Cutout "Tell it what to keep / remove" (v20261114b): cheap Grok (xAI direct, counted in the daily $ cap via
+// chatFetch) turns a plain-English instruction into cutout settings for the on-device tool. Text only (no image is sent). ~$0.001/instruction.
+const CUT_SYS = `You configure an on-device background-removal tool for T-shirt DTF prints. Reply with ONE JSON object only:
+{"settings":{...only the keys you change...},"say":"<=20 words telling the user what you changed"}
+Keys (all optional):
+- mode: "smart" (keep the main object AND text/graphics), "object" (keep only the main solid object), "graphics" (no object; keep everything that differs from the background, e.g. logos/text art)
+- tol: 6-80 background tolerance (higher removes more near-background shades such as glow/vignette; lower keeps faint/dark details). Default 22.
+- reflection: true/false remove floor reflection/glow below the object (keeps only text and thin lines there)
+- forceBelow: true to treat everything below the object as reflection/shadow even when none was detected
+- belowText: true/false keep high-contrast text below the object; belowLines: true/false keep thin straight lines (rules) below the object
+- speck: 1-60 drop loose specks smaller than this (working-scale px)
+- choke: -3..3 shrink (+) or grow (-) the cutout edge in px
+- protect: array of hex colors never to remove (e.g. "#ff6a00" orange); [] clears
+- erase: array of boxes {x0,y0,x1,y1} in 0..1 image fractions to make transparent (e.g. "bottom 15%" -> {"x0":0,"y0":0.85,"x1":1,"y1":1}); keep: same shape, forced opaque
+- addErase / addKeep: boxes to ADD to the existing lists (prefer these for "also remove/keep ...")
+- clearBoxes: true to remove all boxes; clearStrokes: true to remove brush strokes
+Use the info about the detected object box (fractions) to place regions like "below the bag", "the top text" (above the object), "left side".
+Rules: a bag/pouch/bottle/person/product/badge = the "object": keep mode "smart" when the user wants the object AND text kept. "remove the black/background/glow" is what the tool already does - do NOT protect the background colour (never put the detected background colour, or black on a dark background / white on a light background, in protect). Only change tol when they ask for more/less removal ("too much cut" -> lower tol by ~6; "still some glow/haze" -> raise by ~8). Only use forceBelow when they mention a shadow/floor below the object that is still visible.
+Examples: "keep the text and the pouch, remove the black and the floor glow" -> {"settings":{"mode":"smart","reflection":true,"belowText":true},"say":"Keeping the pouch and all text; background and floor glow removed."}
+"just the bag, no words" -> {"settings":{"mode":"object"},"say":"Keeping only the bag."}
+"remove the bottom 15%" -> {"settings":{"addErase":[{"x0":0,"y0":0.85,"x1":1,"y1":1}]},"say":"Erased the bottom 15%."}
+"keep the orange lines" -> {"settings":{"protect":["#ff6a00"],"belowLines":true},"say":"Orange lines protected."}
+Never invent unrelated keys. If the request is unclear, change nothing and say what to try.`;
+const CUT_KEYS = ["mode", "tol", "reflection", "forceBelow", "belowText", "belowLines", "speck", "choke", "protect", "erase", "keep", "addErase", "addKeep", "clearBoxes", "clearStrokes"];
+function cutBox(b) { if (!b || typeof b !== "object") return null; const n = (v) => Math.max(0, Math.min(1, +v || 0)); const o = { x0: n(b.x0), y0: n(b.y0), x1: n(b.x1), y1: n(b.y1) }; if (o.x1 - o.x0 < 0.002 || o.y1 - o.y0 < 0.002) return null; return o; }
+function cutClean(st) {
+  const o = {}; if (!st || typeof st !== "object") return o;
+  for (const k of CUT_KEYS) { if (!(k in st)) continue; const v = st[k];
+    if (k === "mode") { if (["smart", "object", "graphics"].includes(v)) o.mode = v; }
+    else if (k === "tol") o.tol = Math.max(6, Math.min(80, Math.round(+v || 22)));
+    else if (k === "speck") o.speck = Math.max(1, Math.min(60, Math.round(+v || 3)));
+    else if (k === "choke") o.choke = Math.max(-3, Math.min(3, Math.round(+v || 0)));
+    else if (k === "protect") o.protect = (Array.isArray(v) ? v : []).map(String).filter((c) => /^#?[0-9a-f]{6}$/i.test(c)).slice(0, 6).map((c) => (c[0] === "#" ? c : "#" + c));
+    else if (["erase", "keep", "addErase", "addKeep"].includes(k)) o[k] = (Array.isArray(v) ? v : [v]).map(cutBox).filter(Boolean).slice(0, 8);
+    else o[k] = !!v; }
+  return o;
+}
+async function teeCutoutPlan(b, env) {
+  const text = String(b.text || "").replace(/\s+/g, " ").trim().slice(0, 400);
+  if (!text) return { ok: false, error: "Say or type what to keep or remove." };
+  const lim = (o, n) => { try { const t = JSON.stringify(o, (k, v) => (k === "strokes" ? undefined : v)); return t && t.length <= n ? JSON.parse(t) : {}; } catch (e) { return {}; } };
+  const user = { instruction: text, current: lim(b.settings, 3000), detected: lim(b.info, 1200) };
+  const r = await llm(env, CUT_SYS, user, { pick: "grok", json: true, maxTokens: 260, temperature: 0.2, timeout: 20000 });
+  if (r.err) return { ok: false, error: r.err };
+  const o = r.obj || {};
+  const st = cutClean(o.settings || o), bgh = String((b.info && b.info.bg) || "").replace("#", "");
+  if (st.protect && /^[0-9a-f]{6}$/i.test(bgh)) { const bg = [0, 2, 4].map((i) => parseInt(bgh.slice(i, i + 2), 16)); // never protect the background itself
+    st.protect = st.protect.filter((c) => { const v = [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)); return Math.hypot(v[0] - bg[0], v[1] - bg[1], v[2] - bg[2]) > 60; }); }
+  return { ok: true, settings: st, say: String(o.say || "").slice(0, 160), usage: r.usage };
+}
+export const BOOST_ACTIONS = new Set(["chat", "randomize", "cleanup", "remix", "classify", "expand", "vocab", "trending", "looplab", "seeds", "tee", "remix_prompt", "hashtags", "providers", "image", "video", "video_status", "studio_render", "img_fetch", "tee_extend", "tee_upscale", "tee_cutout_plan"]);
 export async function boost(body, env, ch, req) {
   const a = body.action, adult = body.mode === "18+";
   const ip = (req && req.headers.get("CF-Connecting-IP")) || "anon";
@@ -959,6 +1009,7 @@ export async function boost(body, env, ch, req) {
   if (a === "studio_render") { const o = await studioRender(body, env, ip); delete o.status; return J(o, 200, ch); }
   if (a === "tee_extend") return J(await teeExtend(body, env, ip), 200, ch);
   if (a === "tee_upscale") return teeUpscale(body, env, ip, ch);
+  if (a === "tee_cutout_plan") return J(await teeCutoutPlan(body, env), 200, ch);
   if (a === "image") out = await genImage(body, env, adult, ip);
   else if (a === "video") out = await genVideo(body, env, adult, ip);
   else out = await TEXT[a](body, env, adult);

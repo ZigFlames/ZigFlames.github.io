@@ -12,7 +12,7 @@
    Adults 21+ only in any AI prompt; no real-person likeness (enforced again by the worker). */
 (function () {
   "use strict";
-  var V = "20261114a";
+  var V = "20261114b";
   var DEF_EP = "https://zigflames-ai.zigflames.workers.dev";
   function endpoint() { try { var o = localStorage.getItem("pm_ai_endpoint"); if (o) return o; } catch (e) {} return window.PM_AI_ENDPOINT || DEF_EP; }
   function call(action, body, timeout) {
@@ -283,6 +283,222 @@
       saveWork(P.c, l, "bg removed").then(function (rec) { commit(); l.asset = rec.id; afterChange(); msg("Background removed", Math.round(n / (P.c.width * P.c.height) * 100) + "% of pixels cleared · original kept (Reset to original any time)"); });
     }, 30);
   }
+
+  // ---------- 🪄 Smart Cutout (v20261114b): free, on-device, in a Web Worker (tee-cutout-worker.js) ----------
+  // Keep solid object (traced silhouette, fully opaque inside, cut at the contact/shadow line) + keep text/graphics (colour distance
+  // from the sampled background, soft edges, defringe) + remove reflection below the object (only text & thin lines survive there),
+  // Keep/Erase brush, object box handles, Undo/Redo, preview on checker/black/white/heather, and "Tell it what to keep/remove"
+  // (mic or typing → cheap Grok via the worker action tee_cutout_plan → settings; free local fallback). Output = a new PNG asset.
+  var CUT_DEF = { mode: "smart", tol: 22, reflection: true, forceBelow: false, belowText: true, belowLines: true, speck: 3, choke: 0, protect: [], erase: [], keep: [], strokes: [], objectBox: null };
+  var CUT_MAX = 4500, CUT_PREV = 1100;
+  function cutCss() {
+    if (document.getElementById("pm-cut-css")) return;
+    var st = document.createElement("style"); st.id = "pm-cut-css";
+    st.textContent = ".pmcut{position:fixed;inset:0;z-index:2147483000;background:#07070b;overflow:auto;-webkit-overflow-scrolling:touch;padding:10px 10px 40px;color:#e5e7eb;font:13px 'IBM Plex Sans',sans-serif}" +
+      ".pmcut .cbox{max-width:1000px;margin:0 auto}.pmcut h3{margin:4px 0 6px;font:700 17px 'IBM Plex Sans',sans-serif;color:#fde68a}.pmcut .pv{border-radius:12px;padding:8px;text-align:center;touch-action:none;user-select:none;-webkit-user-select:none}" +
+      ".pmcut .pv.checker{background:repeating-conic-gradient(#d4d4d4 0 25%,#8f8f8f 0 50%) 0 0/24px 24px}.pmcut .pv.black{background:#111214}.pmcut .pv.white{background:#f4f4f2}.pmcut .pv.heather{background-color:#9b9ca1;background-image:repeating-linear-gradient(45deg,rgba(255,255,255,.07) 0 2px,rgba(0,0,0,.06) 2px 4px)}" +
+      ".pmcut .stack{position:relative;display:inline-block;max-width:100%;line-height:0}.pmcut .stack canvas{max-width:100%;max-height:60vh;width:auto;height:auto;display:block}.pmcut .stack canvas.ov{position:absolute;left:0;top:0;width:100%;height:100%;max-height:none}" +
+      ".pmcut .row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0}.pmcut .seg button.on{background:#7c3aed;border-color:#a78bfa;color:#fff}.pmcut .muted{color:#94a3b8;font-size:12px}.pmcut .info{font-size:12px;color:#cbd5e1;margin:4px 0}.pmcut .warn{color:#fca5a5}" +
+      ".pmcut textarea{width:100%;min-height:52px;border-radius:10px;background:#0f0f14;color:#f1f5f9;border:1px solid rgba(255,255,255,.18);padding:8px;font:14px 'IBM Plex Sans',sans-serif;box-sizing:border-box}.pmcut .say{color:#bbf7d0;font-size:12px;margin:4px 0}" +
+      ".pmcut progress{width:220px;height:10px}.pmcut .sl{display:flex;gap:8px;align-items:center;font-size:12px}.pmcut .sl input{flex:1;min-width:120px}.pmcut .pane{border:1px solid rgba(255,255,255,.12);border-radius:12px;padding:8px 10px;margin:8px 0;background:rgba(255,255,255,.03)}" +
+      ".pmcut .mic.rec{background:#b91c1c;border-color:#ef4444;color:#fff}.pmcut .big{font-size:14px;padding:9px 14px}";
+    document.head.appendChild(st);
+  }
+  function readPixels(img, iw, ih, W, H) { // strip by strip (no giant canvas: iPad/iPhone canvas limit ~16.7 MP)
+    var out = new Uint8ClampedArray(W * H * 4), sh = Math.max(1, Math.min(H, Math.floor(4e6 / W))), c = canvas(W, sh), x = c.getContext("2d", { willReadFrequently: true });
+    x.imageSmoothingEnabled = true; x.imageSmoothingQuality = "high";
+    for (var y0 = 0; y0 < H; y0 += sh) { var hh = Math.min(sh, H - y0); x.clearRect(0, 0, W, sh); x.drawImage(img, 0, y0 * ih / H, iw, hh * ih / H, 0, 0, W, hh); out.set(x.getImageData(0, 0, W, hh).data, y0 * W * 4); }
+    return out;
+  }
+  function cutLocalPlan(t, S, info) { // free fallback when Grok is unreachable: a few plain-English patterns
+    t = String(t || "").toLowerCase(); var o = {}, m, say = [];
+    if (/\b(only|just)\b.*\b(bag|pouch|object|product|item|badge|logo|shirt|person)\b|\bno (text|words|letters)\b/.test(t)) { o.mode = "object"; say.push("object only"); }
+    if (/\b(text|words|letters|title)\b.*\b(only|just)\b|\bonly (the )?(text|words)/.test(t)) { o.mode = "graphics"; say.push("text/graphics only"); }
+    if (/(still|more|leftover|remaining).*(glow|haze|black|background|smoke|vignette)|remove more/.test(t)) { o.tol = clamp((S.tol || 22) + 8, 6, 80); say.push("tolerance " + o.tol); }
+    if (/too much|cut (in|into|off)|keep more|lost|missing|dark ink|eating/.test(t)) { o.tol = clamp((S.tol || 22) - 6, 6, 80); say.push("tolerance " + o.tol); }
+    if (/(remove|no|drop|get rid of).*(reflection|floor|shadow|glare)/.test(t)) { o.reflection = true; o.forceBelow = true; say.push("below the object cleaned"); }
+    if (/keep (the )?(reflection|floor|shadow)/.test(t)) { o.reflection = false; say.push("reflection kept"); }
+    if (/(keep|protect|save).*(orange)/.test(t)) { o.protect = (S.protect || []).concat(["#ff6a00"]); o.belowLines = true; say.push("orange protected"); }
+    var boxes = []; [["bottom", function (p) { return { x0: 0, y0: 1 - p, x1: 1, y1: 1 }; }], ["top", function (p) { return { x0: 0, y0: 0, x1: 1, y1: p }; }], ["left", function (p) { return { x0: 0, y0: 0, x1: p, y1: 1 }; }], ["right", function (p) { return { x0: 1 - p, y0: 0, x1: 1, y1: 1 }; }]].forEach(function (d) {
+      var re = new RegExp("(remove|erase|cut|delete|drop|clear)[^.]*?" + d[0] + "\\s*(\\d{1,2})\\s*(%|percent)|" + d[0] + "\\s*(\\d{1,2})\\s*(%|percent)"), mm = t.match(re);
+      if (mm) { var pc = +(mm[2] || mm[4]) / 100; if (pc > 0 && pc < 0.9) { boxes.push(d[1](pc)); say.push(d[0] + " " + Math.round(pc * 100) + "% erased"); } } });
+    if (boxes.length) o.addErase = boxes;
+    if (/\b(start over|reset|undo everything|clear)\b/.test(t)) { o.clearBoxes = true; o.clearStrokes = true; say.push("boxes & brush cleared"); }
+    return { settings: o, say: say.length ? "Free quick-parse: " + say.join(", ") : "" };
+  }
+  function openCutout(l) {
+    if (!l || l.t !== "img") return msg("Pick an image layer first");
+    var a = A(l.asset); if (!a) return msg("Image still loading — try again in a second");
+    cutCss();
+    var f = Math.min(1, CUT_MAX / Math.max(a.w, a.h)), W = Math.max(1, Math.round(a.w * f)), H = Math.max(1, Math.round(a.h * f));
+    var S = JSON.parse(JSON.stringify(CUT_DEF)), undoS = [], redoS = [], info = null, prev = null, wk = null, loaded = false, reqId = 0, liveId = 0, busyNow = false, tool = "box", bgm = J("pm_cut_bg", "checker"), brushPct = J("pm_cut_brush", 1.6), showOrig = false, closed = false, pend = null, applyCb = null;
+    var cv = h("canvas", { width: 10, height: 10, "data-pm": "cut-canvas" }), ov = h("canvas", { cls: "ov", width: 10, height: 10, "data-pm": "cut-overlay" });
+    var pv = h("div", { cls: "pv " + bgm, "data-pm": "cut-preview" }, [h("div", { cls: "stack" }, [cv, ov])]);
+    var infoEl = h("div", { cls: "info", "data-pm": "cut-info", text: "Reading your image…" }), sayEl = h("div", { cls: "say", "data-pm": "cut-say" });
+    var prog = h("progress", { max: 100, value: 0, "data-pm": "cut-progress" }), progL = h("span", { cls: "muted", text: "" }), cancelB = btn("✖ Cancel", function () { cancelRun(); }, "sm");
+    var progRow = h("div", { cls: "row", style: "display:none", "data-pm": "cut-busy" }, [prog, progL, cancelB]);
+    var ta = h("textarea", { placeholder: "e.g. keep the text and the pouch, remove the black and the floor glow · remove the bottom 10% · it cut too much of the dark ink", "data-pm": "cut-tell" });
+    var M = h("div", { cls: "pmtee pmcut", "data-pm": "cut-modal" });
+    function segBtns(opts, cur, fn) { var wrap = h("span", { cls: "row seg", style: "margin:0" }); opts.forEach(function (o) { var b = btn(o[1], function () { fn(o[0]); Array.prototype.forEach.call(wrap.children, function (c) { c.classList.toggle("on", c === b); }); }, o[0] === cur ? "on" : "", o[2]); b.setAttribute("data-v", o[0]); wrap.appendChild(b); }); return wrap; }
+    function snapS() { return JSON.stringify(S); }
+    function change(fn, now) { undoS.push(snapS()); if (undoS.length > 60) undoS.shift(); redoS = []; fn(); syncUI(); schedule(now ? 0 : 220); }
+    function schedule(ms) { clearTimeout(pend); pend = setTimeout(function () { runPrev(); }, ms || 0); }
+    var tolR, tolV, chokeR, chokeV, reflC, btxtC, blinC, modeSeg, toolSeg, bsR, bsV;
+    function syncUI() { if (tolR) { tolR.value = S.tol; tolV.textContent = S.tol; chokeR.value = S.choke; chokeV.textContent = (S.choke > 0 ? "−" : S.choke < 0 ? "+" : "") + Math.abs(S.choke) + " px"; reflC.checked = !!S.reflection; btxtC.checked = S.belowText !== false; blinC.checked = S.belowLines !== false;
+      Array.prototype.forEach.call(modeSeg.children, function (c) { c.classList.toggle("on", c.getAttribute("data-v") === S.mode); }); } drawOv(); }
+    function ensureWorker() {
+      if (wk && loaded) return Promise.resolve();
+      return new Promise(function (res, rej) {
+        try { wk = new Worker(UPW + "tee-cutout-worker.js?v=" + V); } catch (e) { return rej(new Error("couldn't start the background cutout worker")); }
+        wk.onerror = function (e) { busy(false); infoEl.textContent = "Cutout worker error: " + (e && e.message || "unknown"); };
+        wk.onmessage = function (e) { var m = e.data || {};
+          if (m.type === "loaded") { loaded = true; res(); return; }
+          if (m.id !== liveId) return;
+          if (m.type === "progress") { prog.value = Math.round(m.p * 100); progL.textContent = (m.label || "Working") + "… " + Math.round(m.p * 100) + "%"; return; }
+          if (m.type === "error") { busy(false); infoEl.textContent = "Cutout failed: " + m.error; if (applyCb) { applyCb(null, m.error); applyCb = null; } return; }
+          if (m.type === "done") { busy(false); if (applyCb) { var cb = applyCb; applyCb = null; cb(m); return; } prev = m; info = m.info; showPrev(); showInfo(); } };
+        busy(true, "Reading your image");
+        setTimeout(function () { try { var px = readPixels(a.img, a.w, a.h, W, H); wk.postMessage({ cmd: "load", w: W, h: H, buf: px.buffer }, [px.buffer]); } catch (e) { busy(false); rej(e); } }, 30);
+      });
+    }
+    function busy(on, label) { busyNow = on; progRow.style.display = on ? "" : "none"; if (on) { prog.value = 0; progL.textContent = (label || "Working") + "…"; } }
+    function cancelRun() { if (wk) { try { wk.terminate(); } catch (e) {} } wk = null; loaded = false; liveId = -1; busy(false); if (applyCb) { applyCb(null, "cancelled"); applyCb = null; } infoEl.textContent = "Cancelled. Change a setting or tap ⟲ Run again to restart."; }
+    function runPrev() { if (closed) return; ensureWorker().then(function () { liveId = ++reqId; busy(true, "Cutting out"); wk.postMessage({ cmd: "run", id: liveId, settings: S, maxSide: CUT_PREV }); }).catch(function (e) { infoEl.textContent = "Couldn't start: " + (e && e.message || e); }); }
+    function showPrev() {
+      if (!prev) return; var w = prev.w, hh = prev.h; if (cv.width !== w || cv.height !== hh) { cv.width = w; cv.height = hh; ov.width = w; ov.height = hh; }
+      var x = cv.getContext("2d"); x.clearRect(0, 0, w, hh);
+      if (showOrig) { x.drawImage(a.img, 0, 0, w, hh); } else x.putImageData(new ImageData(new Uint8ClampedArray(prev.buf), w, hh), 0, 0);
+      drawOv();
+    }
+    function curBox() { return S.objectBox || (info && info.object) || null; }
+    function drawOv() {
+      var x = ov.getContext("2d"), w = ov.width, hh = ov.height; x.clearRect(0, 0, w, hh); if (showOrig) return;
+      var sc = w / Math.max(1, ov.getBoundingClientRect().width || w), b = curBox();
+      if (b && tool === "box") { x.save(); x.strokeStyle = "#facc15"; x.lineWidth = 2 * sc; x.setLineDash([8 * sc, 6 * sc]); x.strokeRect(b.x0 * w, b.y0 * hh, (b.x1 - b.x0) * w, (b.y1 - b.y0) * hh); x.setLineDash([]); x.fillStyle = "#facc15";
+        [[b.x0, b.y0], [b.x1, b.y0], [b.x1, b.y1], [b.x0, b.y1]].forEach(function (c) { x.fillRect(c[0] * w - 9 * sc, c[1] * hh - 9 * sc, 18 * sc, 18 * sc); }); x.restore(); }
+      (S.erase || []).concat([]).forEach(function (bx) { x.save(); x.strokeStyle = "rgba(239,68,68,.9)"; x.lineWidth = 1.5 * sc; x.setLineDash([4 * sc, 4 * sc]); x.strokeRect(bx.x0 * w, bx.y0 * hh, (bx.x1 - bx.x0) * w, (bx.y1 - bx.y0) * hh); x.restore(); });
+      if (stroke) { x.save(); x.fillStyle = stroke.t === "keep" ? "rgba(34,197,94,.45)" : "rgba(239,68,68,.45)"; var r = stroke.r * Math.max(w, hh); stroke.pts.forEach(function (p) { x.beginPath(); x.arc(p[0] * w, p[1] * hh, r, 0, Math.PI * 2); x.fill(); }); x.restore(); }
+      if (hover && tool !== "box") { x.save(); x.strokeStyle = tool === "keep" ? "#22c55e" : "#ef4444"; x.lineWidth = 1.5 * sc; x.beginPath(); x.arc(hover[0] * w, hover[1] * hh, brushPct / 100 * Math.max(w, hh), 0, Math.PI * 2); x.stroke(); x.restore(); }
+    }
+    function showInfo() {
+      if (!info) return; var t = [];
+      t.push("Background: " + info.bgType + " " + info.bg);
+      t.push(info.object ? "Object: found (" + (info.seed === "your box" ? "your box" : "auto") + ")" : (S.mode === "graphics" ? "Object: off (text/graphics mode)" : "Object: none found — keeping graphics by colour"));
+      if (info.object) t.push(info.reflection ? "Reflection/glow below it: removed (kept " + info.text + " text piece" + (info.text === 1 ? "" : "s") + ", " + info.lines + " line" + (info.lines === 1 ? "" : "s") + ")" : (S.reflection ? "No reflection found below it" : "Reflection kept"));
+      infoEl.replaceChildren(h("span", { text: t.join(" · ") }));
+      if (info.busy) ap(infoEl, h("div", { cls: "warn", text: "⚠ Busy background — this free tool works best on plain dark/light backgrounds. Try ✨ Grok clean background (≈ $0.04) first, or use the Keep/Erase brush." }));
+      ap(infoEl, h("div", { cls: "muted", text: "Preview " + prev.w + " × " + prev.h + " px · ✔ Use this cutout builds the full " + W + " × " + H + " px PNG" + (f < 1 ? " (your " + a.w + " × " + a.h + " image is capped at " + CUT_MAX + " px for this tool)" : "") }));
+    }
+    // ---- pointer: object box handles / brush ----
+    var drag = null, stroke = null, hover = null;
+    function nPt(e) { var r = ov.getBoundingClientRect(); return [clamp((e.clientX - r.left) / r.width, 0, 1), clamp((e.clientY - r.top) / r.height, 0, 1)]; }
+    ov.addEventListener("pointerdown", function (e) {
+      if (!prev || showOrig) return; e.preventDefault(); try { ov.setPointerCapture(e.pointerId); } catch (x) {}
+      var p = nPt(e), r = ov.getBoundingClientRect(), tolN = 22 / Math.max(1, r.width), tolNy = 22 / Math.max(1, r.height);
+      if (tool === "box") { var b = curBox() || { x0: p[0], y0: p[1], x1: p[0], y1: p[1] }, cs = [["x0", "y0"], ["x1", "y0"], ["x1", "y1"], ["x0", "y1"]], hitC = null;
+        cs.forEach(function (c) { if (Math.abs(p[0] - b[c[0]]) < tolN && Math.abs(p[1] - b[c[1]]) < tolNy) hitC = c; });
+        if (hitC) drag = { k: "corner", c: hitC, b: Object.assign({}, b) }; else if (p[0] > b.x0 && p[0] < b.x1 && p[1] > b.y0 && p[1] < b.y1) drag = { k: "move", p0: p, b: Object.assign({}, b) }; else drag = { k: "new", p0: p, b: { x0: p[0], y0: p[1], x1: p[0], y1: p[1] } };
+        S._drag = drag.b; return; }
+      stroke = { t: tool, r: brushPct / 100, pts: [p] }; drawOv();
+    });
+    ov.addEventListener("pointermove", function (e) {
+      var p = nPt(e); hover = p;
+      if (drag) { var b = drag.b, o = drag;
+        if (o.k === "corner") { b[o.c[0]] = p[0]; b[o.c[1]] = p[1]; }
+        else if (o.k === "move") { var dx = p[0] - o.p0[0], dy = p[1] - o.p0[1], w0 = o.b0 || (o.b0 = Object.assign({}, b)); b.x0 = clamp(w0.x0 + dx, 0, 1); b.x1 = clamp(w0.x1 + dx, 0, 1); b.y0 = clamp(w0.y0 + dy, 0, 1); b.y1 = clamp(w0.y1 + dy, 0, 1); }
+        else { b.x0 = Math.min(o.p0[0], p[0]); b.x1 = Math.max(o.p0[0], p[0]); b.y0 = Math.min(o.p0[1], p[1]); b.y1 = Math.max(o.p0[1], p[1]); }
+        var keepObj = S.objectBox; S.objectBox = { x0: Math.min(b.x0, b.x1), y0: Math.min(b.y0, b.y1), x1: Math.max(b.x0, b.x1), y1: Math.max(b.y0, b.y1) }; drawOv(); S.objectBox = keepObj; S._live = { x0: Math.min(b.x0, b.x1), y0: Math.min(b.y0, b.y1), x1: Math.max(b.x0, b.x1), y1: Math.max(b.y0, b.y1) };
+        var x = ov.getContext("2d"), w = ov.width, hh = ov.height, L2 = S._live; x.clearRect(0, 0, w, hh); x.strokeStyle = "#facc15"; x.lineWidth = 2; x.strokeRect(L2.x0 * w, L2.y0 * hh, (L2.x1 - L2.x0) * w, (L2.y1 - L2.y0) * hh); return; }
+      if (stroke) { stroke.pts.push(p); }
+      drawOv();
+    });
+    function pUp() {
+      if (drag) { var L2 = S._live; drag = null; delete S._drag; delete S._live; if (L2 && L2.x1 - L2.x0 > 0.03 && L2.y1 - L2.y0 > 0.03) change(function () { S.objectBox = L2; if (S.mode === "graphics") S.mode = "smart"; }, true); else drawOv(); return; }
+      if (stroke) { var st = stroke; stroke = null; change(function () { S.strokes = (S.strokes || []).concat([{ t: st.t, r: +st.r.toFixed(4), pts: st.pts.map(function (q) { return [+q[0].toFixed(4), +q[1].toFixed(4)]; }) }]); }, true); }
+    }
+    ov.addEventListener("pointerup", pUp); ov.addEventListener("pointercancel", pUp); ov.addEventListener("pointerleave", function () { hover = null; if (!stroke && !drag) drawOv(); });
+    // ---- tell it (mic + Grok) ----
+    var SR = window.SpeechRecognition || window.webkitSpeechRecognition, rec = null, micB = btn(SR ? "🎤 Speak" : "🎤 Dictate", function () {
+      if (!SR) { ta.focus(); sayEl.textContent = "Tap the 🎤 on your keyboard to dictate, then tap ✨ Do it."; return; }
+      if (rec) { try { rec.stop(); } catch (e) {} return; }
+      try { rec = new SR(); rec.lang = navigator.language || "en-US"; rec.interimResults = true; rec.continuous = false; var base = ta.value ? ta.value.replace(/\s*$/, " ") : "";
+        rec.onresult = function (ev) { var t = ""; for (var i = 0; i < ev.results.length; i++) t += ev.results[i][0].transcript; ta.value = base + t; };
+        rec.onend = function () { rec = null; micB.classList.remove("rec"); micB.textContent = "🎤 Speak"; if (ta.value.trim()) sayEl.textContent = "Got it — tap ✨ Do it."; };
+        rec.onerror = function (ev) { sayEl.textContent = "Mic: " + (ev && ev.error || "not available") + " — you can type instead."; };
+        rec.start(); micB.classList.add("rec"); micB.textContent = "■ Stop"; sayEl.textContent = "Listening…"; } catch (e) { rec = null; sayEl.textContent = "Mic not available here — type instead."; }
+    }, "mic", "Speak your instruction (uses the browser's speech recognition)");
+    function applyPlan(st, say, cost) {
+      if (!st || !Object.keys(st).length) { sayEl.textContent = say || "Nothing to change — try e.g. \"remove the bottom 10%\" or \"it cut too much\"."; return; }
+      change(function () {
+        Object.keys(st).forEach(function (k) {
+          if (k === "addErase") S.erase = (S.erase || []).concat(st[k]); else if (k === "addKeep") S.keep = (S.keep || []).concat(st[k]);
+          else if (k === "clearBoxes") { if (st[k]) { S.erase = []; S.keep = []; } } else if (k === "clearStrokes") { if (st[k]) S.strokes = []; }
+          else S[k] = st[k]; });
+      }, true);
+      sayEl.textContent = "✓ " + (say || "Updated") + (cost || "");
+    }
+    var doB = btn("✨ Do it (Grok ≈ $0.002)", function () {
+      var t = ta.value.trim(); if (!t) { sayEl.textContent = "Type or speak what to keep / remove first."; return; }
+      doB.disabled = true; sayEl.textContent = "Asking Grok…";
+      var sendS = JSON.parse(JSON.stringify(S)); delete sendS.strokes;
+      call("tee_cutout_plan", { text: t, settings: sendS, info: info || {} }, 25000).then(function (j) {
+        doB.disabled = false;
+        if (j && j.ok) { var u = j.usage || {}; applyPlan(j.settings, j.say, " · " + (u.engine === "xai" ? "Grok" : "free AI") + " ≈ $" + Number(u.est_usd || 0).toFixed(4)); return; }
+        var lp = cutLocalPlan(t, S, info); if (lp.say) applyPlan(lp.settings, lp.say + " (Grok unavailable: " + ((j && j.error) || "no reply") + ")"); else sayEl.textContent = "Grok unavailable (" + ((j && j.error) || "no reply") + ") and the free quick-parse didn't understand — try the brush or the sliders.";
+      });
+    }, "go", "Cheap Grok (xAI) turns your words into the settings below (≈ $0.001–0.002, counted in the $3/day AI cap). No image is sent.");
+    // ---- layout ----
+    tolR = h("input", { type: "range", min: 6, max: 80, step: 1, value: S.tol, on: { change: function () { var v = +tolR.value; change(function () { S.tol = v; }); }, input: function () { tolV.textContent = tolR.value; } } }); tolV = h("span", { cls: "val", text: String(S.tol) });
+    chokeR = h("input", { type: "range", min: -3, max: 3, step: 1, value: S.choke, on: { change: function () { var v = +chokeR.value; change(function () { S.choke = v; }); } } }); chokeV = h("span", { cls: "val", text: "0 px" });
+    reflC = h("input", { type: "checkbox", checked: true, on: { change: function () { var v = reflC.checked; change(function () { S.reflection = v; }, true); } } });
+    btxtC = h("input", { type: "checkbox", checked: true, on: { change: function () { var v = btxtC.checked; change(function () { S.belowText = v; }, true); } } });
+    blinC = h("input", { type: "checkbox", checked: true, on: { change: function () { var v = blinC.checked; change(function () { S.belowLines = v; }, true); } } });
+    modeSeg = segBtns([["smart", "🪄 Object + text", "Keep the main object (fully solid) AND all text / graphics"], ["object", "📦 Keep solid object", "Only the main object, fully opaque inside"], ["graphics", "🔤 Text / graphics only", "No object detection — keep everything that differs from the background"]], S.mode, function (v) { change(function () { S.mode = v; }, true); });
+    toolSeg = segBtns([["box", "⬚ Object box", "Drag the yellow corners if the object was found wrong, or drag a new box around it"], ["keep", "🟢 Keep brush", "Paint over parts that must stay"], ["erase", "🔴 Erase brush", "Paint over parts to remove"]], tool, function (v) { tool = v; drawOv(); });
+    bsR = h("input", { type: "range", min: 0.3, max: 8, step: 0.1, value: brushPct, on: { input: function () { brushPct = +bsR.value; SJ("pm_cut_brush", brushPct); bsV.textContent = Math.round(brushPct / 100 * Math.max(W, H)) + " px"; drawOv(); } } }); bsV = h("span", { cls: "val", text: Math.round(brushPct / 100 * Math.max(W, H)) + " px" });
+    var bgSeg = segBtns([["checker", "▦ Checker"], ["black", "■ Black tee"], ["white", "□ White tee"], ["heather", "◩ Heather"]], bgm, function (v) { bgm = v; SJ("pm_cut_bg", v); pv.className = "pv " + v; });
+    var useB = btn("✔ Use this cutout", function () { doApply(); }, "go big", "Builds the full-size transparent PNG and puts it on the shirt (original kept — Reset to original any time)");
+    var origB = btn("👁 Original", function () { showOrig = !showOrig; origB.classList.toggle("on", showOrig); showPrev(); }, "", "Compare with the original");
+    ap(M, h("div", { cls: "cbox" }, [
+      h("div", { cls: "row", style: "justify-content:space-between" }, [h("h3", { text: "🪄 Smart Cutout · free, on your device" }), h("span", { cls: "row", style: "margin:0" }, [useB, btn("✖ Close", function () { close(); }, "", "Close without changing your art")])]),
+      h("div", { cls: "row" }, [bgSeg, origB]), pv, progRow, infoEl,
+      h("div", { cls: "pane" }, [h("div", { cls: "row" }, [modeSeg]),
+        h("div", { cls: "row" }, [h("label", { cls: "ci" }, [reflC, " Remove reflection / glow below the object"]), h("label", { cls: "ci" }, [btxtC, " keep text below it"]), h("label", { cls: "ci" }, [blinC, " keep thin lines below it"])]),
+        h("label", { cls: "sl" }, [h("span", { text: "Background tolerance" }), tolR, tolV]), h("div", { cls: "muted", text: "Higher removes more glow / haze; lower keeps faint dark details." }),
+        h("label", { cls: "sl" }, [h("span", { text: "Edge shrink / grow" }), chokeR, chokeV])]),
+      h("div", { cls: "pane" }, [h("div", { cls: "row" }, [toolSeg, btn("⟲ Auto box", function () { change(function () { S.objectBox = null; }, true); }, "sm", "Forget your box and auto-detect again")]),
+        h("label", { cls: "sl" }, [h("span", { text: "Brush size" }), bsR, bsV]),
+        h("div", { cls: "row" }, [btn("↶ Undo", function () { if (!undoS.length) return; redoS.push(snapS()); S = JSON.parse(undoS.pop()); syncUI(); schedule(0); }), btn("↷ Redo", function () { if (!redoS.length) return; undoS.push(snapS()); S = JSON.parse(redoS.pop()); syncUI(); schedule(0); }),
+          btn("🧽 Clear brush & boxes", function () { change(function () { S.strokes = []; S.erase = []; S.keep = []; }, true); }, "sm"), btn("↺ Defaults", function () { change(function () { S = JSON.parse(JSON.stringify(CUT_DEF)); }, true); }, "sm")])]),
+      h("div", { cls: "pane" }, [h("div", { cls: "row", style: "margin-top:0" }, [h("b", { text: "🗣 Tell it what to keep / remove" })]), ta, h("div", { cls: "row" }, [micB, doB]), sayEl,
+        h("div", { cls: "muted", text: "Grok (xAI) reads only your words + the settings (no image) and changes the settings — about $0.001–0.002 each, inside the $3/day AI cap. If Grok is down, a free quick-parse handles simple asks (\"remove the bottom 10%\", \"it cut too much\")." })])]));
+    function close() { closed = true; clearTimeout(pend); if (rec) { try { rec.stop(); } catch (e) {} } if (wk) { try { wk.terminate(); } catch (e) {} } wk = null; M.remove(); document.removeEventListener("keydown", onKey); }
+    function onKey(e) { if (e.key === "Escape") close(); }
+    document.addEventListener("keydown", onKey);
+    function doApply() {
+      if (busyNow && !applyCb) { /* let the preview finish first */ }
+      useB.disabled = true;
+      ensureWorker().then(function () {
+        liveId = ++reqId; busy(true, "Building the full-size cutout");
+        applyCb = function (m, err) {
+          if (!m) { useB.disabled = false; if (err && err !== "cancelled") infoEl.textContent = "Couldn't build it: " + err; return; }
+          progL.textContent = "Saving PNG…"; progRow.style.display = "";
+          var buf = new Uint8ClampedArray(m.buf), w = m.w, hh = m.h;
+          bigImage(w, hh, function (ctx, y0, sh) { var n = Math.min(sh, hh - y0); ctx.putImageData(new ImageData(new Uint8ClampedArray(buf.buffer, y0 * w * 4, n * w * 4), w, n), 0, 0); }).then(function (b) {
+            return saveBlob(b, w, hh, l, "smart cutout", { cut: { mode: S.mode, tol: S.tol, refl: !!S.reflection } });
+          }).then(function (rec2) {
+            commit(); l.asset = rec2.id; close(); afterChange();
+            msg("🪄 Smart cutout applied", w + " × " + hh + " px transparent PNG · original kept (Reset to original any time) · DTF export / AI Upscale use this version");
+          }).catch(function (e) { busy(false); useB.disabled = false; infoEl.textContent = "Couldn't save the cutout: " + (e && e.message || e); });
+        };
+        wk.postMessage({ cmd: "run", id: liveId, settings: S, maxSide: 0 });
+      }).catch(function (e) { useB.disabled = false; infoEl.textContent = "Couldn't start: " + (e && e.message || e); });
+    }
+    document.body.appendChild(M); syncUI(); runPrev();
+    CUT_LIVE = { S: function () { return S; }, info: function () { return info; }, close: close, apply: doApply, setTool: function (t) { tool = t; Array.prototype.forEach.call(toolSeg.children, function (c) { c.classList.toggle("on", c.getAttribute("data-v") === t); }); drawOv(); }, busy: function () { return busyNow; } };
+    return M;
+  }
+  var CUT_LIVE = null;
 
   // ---------- DTF checks ----------
   function preset() { var p = PRESETS[D.preset] || PRESETS.dtf; return { id: D.preset, label: p.label, min: D.preset === "custom" ? clamp(+D.customMin || 300, 72, 1200) : p.min, semi: p.semi, ppi: 300 }; }
@@ -1162,6 +1378,8 @@
       var a = A(l.asset), o = A(l.orig);
       ap(el, h("h4", { text: "Background" }));
       els.tol = h("input", { type: "range", min: 4, max: 90, value: J("pm_tee_tol", 30), on: { input: function () { tv.textContent = els.tol.value; SJ("pm_tee_tol", +els.tol.value); } } }); var tv = h("span", { cls: "val", text: String(els.tol.value) });
+      ap(el, h("div", { cls: "row" }, [btn("🪄 Smart Cutout · free", function () { openCutout(l); }, "go", "Free, on your device: keeps the main object (fully solid) + all text, removes dark/light backgrounds, glow and floor reflections. Brush, object box and \"tell it\" box with mic.")]),
+        h("div", { cls: "muted", text: "Best for detailed art on a dark or light backdrop (album covers, product shots). The simple tools below are still here." }));
       ap(el, h("label", { cls: "sl" }, [h("span", { text: "Tolerance" }), els.tol, tv]),
         h("div", { cls: "row" }, [btn("✂ Auto remove background", function () { runBg({ mode: "auto", tol: +els.tol.value }); }, "go", "Removes the flat background touching the edges (great for logos and AI art on plain backgrounds)"),
           btn("🎯 Click to erase an area", function () { tool = "erase"; els.stage.classList.add("tool"); msg("Click the area to erase on the shirt preview (connected pixels of that color)"); }),
@@ -1379,5 +1597,5 @@
     if (el) el.replaceChildren(); els = {}; root = null;
   }
   window.PMTeeStudio = { mount: mount, unmount: unmount, version: V, _analyze: function () { return analyze(); }, _exportDTF: function () { return exportDTF(); }, _exportMockup: function () { return exportMockup(); },
-    _runBg: function (o) { return runBg(o); }, _fit: { venice: function () { return veniceUpscale(L()); }, smart: function () { return smartFit(L()); }, crop: function () { return cropToFill(L()); }, extend: function () { return aiExtend(L()); }, upscale: function () { return aiUpscale(L()); }, ppi: function () { return ppiText(); }, plan: function () { var a = A(L().asset); return cropPlan(a, L().flip); } }, _tab: function (t) { tab = t; renderTab(); }, _encode: encodePNG };
+    _runBg: function (o) { return runBg(o); }, _cutout: function () { return openCutout(L()); }, _cut: function () { return CUT_LIVE; }, _fit: { venice: function () { return veniceUpscale(L()); }, smart: function () { return smartFit(L()); }, crop: function () { return cropToFill(L()); }, extend: function () { return aiExtend(L()); }, upscale: function () { return aiUpscale(L()); }, ppi: function () { return ppiText(); }, plan: function () { var a = A(L().asset); return cropPlan(a, L().flip); } }, _tab: function (t) { tab = t; renderTab(); }, _encode: encodePNG };
 })();
