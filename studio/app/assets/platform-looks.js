@@ -5,7 +5,7 @@
  */
 (function () {
   "use strict";
-  var V = "20261106a";
+  var V = "20261118a";
   var STORE = "pm.looks.v1";
   var FALLBACK_P = 0.25; // variety.json rule: fall back to shared pools on a 25% chance
 
@@ -2216,12 +2216,19 @@
     return i >= 0 ? (params.slice(0, i) + " " + mo + params.slice(i)).replace(/\s{2,}/g, " ").trim() : (params + " " + mo).trim();
   }
   // Final prompt: body, then (optional) tag block, then params LAST.
+  function negLine() {
+    try { return (window.PMNegatives && window.PMNegatives.line && window.PMNegatives.line()) || ""; } catch (e) { return ""; }
+  }
   function compose(res) {
     var ex = res.noExtra ? { words: [], tags: [] } : parseExtra(extraGet(), res);
     var body = res.body || "";
     if (ex.words.length) body = body.replace(/[\s,]+$/, "") + (body ? ", " : "") + ex.words.join(", ");
     var tags = (res.withTags && res.tags ? res.tags : []).concat(ex.tags);
-    return [body, tags.length ? tags.join(" ") : "", res.params || ""].filter(Boolean).join(" ").replace(/\s{2,}/g, " ").trim();
+    var params = res.params || "";
+    try { if (window.PMNegatives && window.PMNegatives.mergeNo) params = window.PMNegatives.mergeNo(params); } catch (e) {}
+    var neg = negLine();
+    var out = [body, tags.length ? tags.join(" ") : "", params].filter(Boolean).join(" ").replace(/\s{2,}/g, " ").trim();
+    return neg ? out + "\n" + neg : out;
   }
   // ---- Your words / #hashtags (type-in under the hashtag line) ----
   // Words go into the prompt body (before --params), #hashtags join the hashtag line; both deduped; adults 21+ guards apply.
@@ -2304,7 +2311,7 @@
     S.tightBusy = true; res.tightNote = "Tightening\u2026"; renderPanel();
     var before = res.body;
     ensureTighten().then(function (T) {
-      return T.run({ prompt: before + (res.params ? " " + res.params : ""), negative: "", mode: isAdult() ? "18+" : "SFW", timeout: 30000 });
+      return T.run({ prompt: before + (res.params ? " " + res.params : ""), negative: (window.PMNegatives && window.PMNegatives.text && window.PMNegatives.text()) || "", mode: isAdult() ? "18+" : "SFW", timeout: 30000 });
     }).then(function (r) {
       var nb = lookBodyOf(r && r.prompt, res.params);
       if (!nb || nb.length >= before.length || (/21\+/.test(before) && !/21\+/.test(nb)) || hasBlocked(nb)) {
@@ -2707,6 +2714,20 @@
       h("span", { cls: "pml-k", style: "letter-spacing:.12em", text: "key DNA \u00b7 weighted ::2" })]));
     P.appendChild(R.focus);
     P.appendChild(h("button", { cls: "pml-remix", type: "button", "data-pm": "look-remix", style: "margin-top:12px", text: S.result ? "REMIX AGAIN" : "REMIX", on: { click: doRemix } }));
+    if (window.PMNegatives && typeof window.PMNegatives.mount === "function") {
+      var negHost = h("div", { "data-pm": "look-neg-host" });
+      P.appendChild(negHost);
+      window.PMNegatives.mount(negHost, {
+        copyText: copyText,
+        toast: function (t, d) { toast(t, d); },
+        onChange: function () {
+          var r = S.result; if (!r) return;
+          r.text = compose(r); save();
+          if (R.result) R.result.textContent = r.text;
+          try { S.api.current.setPrompt(r.text); } catch (e) {}
+        }
+      });
+    }
 
     if (S.result) {
       var res = S.result;

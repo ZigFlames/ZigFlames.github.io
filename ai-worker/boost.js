@@ -33,6 +33,42 @@ function frame21(p) {
   if (PEOPLE_RE.test(p) && !/\b21\s*\+|\badults?\b/i.test(p)) p = "adult (21+) " + p.replace(/^\s*(?:a|an)\s+/i, "");
   return p;
 }
+
+const NEG_SAFE = ["child", "minor", "teen", "young-looking", "childlike", "underage", "school uniform", "real person", "celebrity likeness", "trademarked logos"];
+const VENICE_NEG_BASE = "child, minor, teen, underage, young-looking, cartoon, cgi, plastic skin, watermark, text";
+function negTerms(s) { return String(s || "").split(/,+/).map((t) => t.replace(/\s+/g, " ").trim()).filter(Boolean); }
+function negUniq(list) {
+  const seen = new Set(), out = [];
+  (list || []).forEach((t) => { const k = t.toLowerCase(); if (!k || seen.has(k)) return; seen.add(k); out.push(t); });
+  return out;
+}
+// Pull labeled negatives out of a pasted Platform Looks prompt BEFORE the minor/likeness gate.
+// Otherwise "Negative prompt: child, minor, teen, real person" would be refused as a positive.
+function takeNeg(raw, extra) {
+  let t = String(raw || "");
+  const parts = negTerms(extra);
+  t = t.replace(/(?:^|\n)\s*Negative\s*prompt:\s*([^\n]+)/gi, (_, n) => { parts.push(...negTerms(n)); return "\n"; });
+  t = t.replace(/\bNegative\s*prompt:\s*([^\n]+)/gi, (_, n) => { parts.push(...negTerms(n)); return " "; });
+  t = t.replace(/\bAvoid:\s*([^.]+)\.?/gi, (_, n) => { parts.push(...negTerms(n)); return " "; });
+  t = t.replace(/(?:^|\s)--no\s+(.+?)(?=\s+--[a-z]|$)/gi, (_, n) => { parts.push(...negTerms(n)); return " "; });
+  t = t.replace(/\s{2,}/g, " ").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  return { prompt: t, negative: negUniq(NEG_SAFE.concat(parts)).join(", ") };
+}
+function bodyNeg(b) { return String((b && (b.negativePrompt || b.negative_prompt)) || ""); }
+function veniceNeg(neg) { return negUniq(negTerms(VENICE_NEG_BASE).concat(negTerms(neg))).join(", ").slice(0, 1200); }
+function grokAvoid(p, neg) {
+  p = String(p || "");
+  neg = String(neg || "").trim();
+  if (!neg) return p;
+  if (/\bAvoid:\s*/i.test(p)) {
+    return p.replace(/\bAvoid:\s*([^.]*?)\.?(\s*)$/i, (_, have, tail) => {
+      const extra = negUniq(negTerms(neg)).filter((t) => have.toLowerCase().indexOf(t.toLowerCase()) < 0);
+      return "Avoid: " + (have.replace(/[,\s]+$/, "") + (extra.length ? ", " + extra.join(", ") : have ? "" : neg)).replace(/^,\s*/, "") + "." + (tail || "");
+    }).slice(0, 2400);
+  }
+  return (p.replace(/[.,;\s]+$/, "") + ". Avoid: " + neg + ".").slice(0, 2400);
+}
+
 function strList(a, n, max, adult) {
   return (Array.isArray(a) ? a : []).filter((x) => typeof x === "string" || typeof x === "number").map((x) => scrub(String(x), adult, max)).filter(Boolean).slice(0, n);
 }
@@ -489,8 +525,9 @@ async function capAdd(env, ip, kind, usd) {
   return tot;
 }
 // Media prompt gate: refuse minors / likeness, scrub, frame adults 21+.
-async function mediaPrompt(env, raw, adult) {
-  const t = String(raw || "").slice(0, 2500);
+async function mediaPrompt(env, raw, adult, extraNeg) {
+  const pulled = takeNeg(raw, extraNeg);
+  const t = String(pulled.prompt || "").slice(0, 2500);
   if (!t.trim()) return { err: "empty prompt", status: 400 };
   if (MINOR_HARD.test(t)) return { err: "Refused: adults only (21+). Remove any age / minor wording.", status: 422, refused: "minor" };
   if (LIKENESS_RE.test(t)) return { err: "Refused: no real or named person likeness (celebrities, lookalikes, people you know).", status: 422, refused: "likeness" };
@@ -504,7 +541,7 @@ async function mediaPrompt(env, raw, adult) {
   let p = scrub(t, adult, 2000);
   p = frame21(p);
   if (!adult) p += ". Tasteful, non-explicit.";
-  return { prompt: p, screen_usd: s.usage ? s.usage.est_usd : 0 };
+  return { prompt: p, negative: pulled.negative, screen_usd: s.usage ? s.usage.est_usd : 0 };
 }
 const AR = { "9:16": [768, 1344], "3:4": [896, 1152], "1:1": [1024, 1024], "4:3": [1152, 896], "16:9": [1344, 768], "2:3": [832, 1216] };
 // Venice image API caps width/height at 1280 (docs). 9:16 and 16:9 in AR exceed that.
@@ -518,7 +555,7 @@ async function genImage(b, env, adult, ip) {
   if (!P) return { err: "unknown provider", status: 400 };
   if (P.adult && !adult) return { err: "This provider is only available in 18+ mode.", status: 403, locked: true };
   if (P.key && !env[P.key]) return { err: "needs key", needs_key: P.key, status: 503, provider: id };
-  const g = await mediaPrompt(env, b.prompt, adult); if (g.err) return g; g.prompt = ngImg(b, g.prompt);
+  const g = await mediaPrompt(env, b.prompt, adult, bodyNeg(b)); if (g.err) return g; g.prompt = ngImg(b, g.prompt); if (g.negative && (id === "xai" || id === "openrouter")) g.prompt = grokAvoid(g.prompt, g.negative);
   const capErr = await capCheck(env, ip, "image", P.usd); if (capErr) return { err: capErr, status: 429, capped: true };
   const ar = AR[b.aspect] ? b.aspect : "9:16", [w, h] = AR[ar];
   let url = "", r, d;
@@ -536,15 +573,15 @@ async function genImage(b, env, adult, ip) {
     } else if (id === "venice" || id === "venice_grok") {
       const [vw, vh] = fitPx(w, h, 1280);
       r = await fetch("https://api.venice.ai/api/v1/image/generate", { method: "POST", headers: { Authorization: "Bearer " + env.VENICE_API_KEY, "Content-Type": "application/json" },
-        body: JSON.stringify({ model: P.model, prompt: g.prompt.slice(0, 1400), negative_prompt: "child, minor, teen, underage, young-looking, cartoon, cgi, plastic skin, watermark, text", width: vw, height: vh, safe_mode: !adult, format: "webp", hide_watermark: true }) });
+        body: JSON.stringify({ model: P.model, prompt: g.prompt.slice(0, 1400), negative_prompt: veniceNeg(g.negative), width: vw, height: vh, safe_mode: !adult, format: "webp", hide_watermark: true }) });
       d = await r.json().catch(() => null); url = d && d.images && d.images[0] ? "data:image/webp;base64," + d.images[0] : "";
     } else if (id === "fal" || id === "fal_schnell") {
       r = await fetch("https://fal.run/" + P.model, { method: "POST", headers: { Authorization: "Key " + env.FAL_KEY, "Content-Type": "application/json" },
-        body: JSON.stringify(Object.assign({ prompt: g.prompt, image_size: { width: w, height: h }, num_images: 1, enable_safety_checker: !adult || !P.adult }, id === "fal_schnell" ? { num_inference_steps: 4 } : {})) });
+        body: JSON.stringify(Object.assign({ prompt: g.prompt, image_size: { width: w, height: h }, num_images: 1, enable_safety_checker: !adult || !P.adult }, id === "fal_schnell" ? { num_inference_steps: 4 } : {}, g.negative ? { negative_prompt: veniceNeg(g.negative) } : {})) });
       d = await r.json().catch(() => null); url = d && d.images && d.images[0] && d.images[0].url || "";
     } else if (id === "modelslab") {
       r = await fetch("https://modelslab.com/api/v6/images/text2img", { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key: env.MODELSLAB_API_KEY, model_id: P.model, prompt: g.prompt, negative_prompt: "child, minor, teen, underage, young-looking, cartoon, cgi, watermark, text", width: String(Math.min(w, 1024)), height: String(Math.min(h, 1024)), samples: "1", safety_checker: adult ? "no" : "yes" }) });
+        body: JSON.stringify({ key: env.MODELSLAB_API_KEY, model_id: P.model, prompt: g.prompt, negative_prompt: veniceNeg(g.negative), width: String(Math.min(w, 1024)), height: String(Math.min(h, 1024)), samples: "1", safety_checker: adult ? "no" : "yes" }) });
       d = await r.json().catch(() => null); url = d && d.output && d.output[0] || "";
     }
   } catch (e) { if (id === "xai") return freePreview(env, ip, g.prompt, w, h, "xAI unreachable", "image"); return { err: "provider unreachable", status: 502, provider: id }; }
@@ -591,7 +628,8 @@ async function genVideo(b, env, adult, ip) {
   if (!P) return { err: "unknown provider", status: 400 };
   if (P.adult && !adult) return { err: "This provider is only available in 18+ mode.", status: 403, locked: true };
   if (!env[P.key]) return { err: "needs key", needs_key: P.key, status: 503, provider: id };
-  const g = await mediaPrompt(env, b.prompt, adult); if (g.err) return g;
+  const g = await mediaPrompt(env, b.prompt, adult, bodyNeg(b)); if (g.err) return g;
+  if (id === "xai" && g.negative) g.prompt = grokAvoid(g.prompt, g.negative);
   let img = "", scr = 0;
   if (P.i2v) {
     img = String(b.image_url || "");
@@ -613,7 +651,7 @@ async function genVideo(b, env, adult, ip) {
       d = await r.json().catch(() => null); job = d && d.request_id || "";
     } else {
       r = await fetch("https://api.venice.ai/api/v1/video/queue", { method: "POST", headers: { Authorization: "Bearer " + env.VENICE_API_KEY, "Content-Type": "application/json" },
-        body: JSON.stringify(Object.assign({ model: P.model, prompt: g.prompt.slice(0, 2400), duration: dur + "s", resolution: res }, P.i2v ? { image_url: img } : { aspect_ratio: ar })) });
+        body: JSON.stringify(Object.assign({ model: P.model, prompt: (g.negative ? grokAvoid(g.prompt, g.negative) : g.prompt).slice(0, 2400), duration: dur + "s", resolution: res }, P.i2v ? { image_url: img } : { aspect_ratio: ar })) });
       d = await r.json().catch(() => null); job = d && d.queue_id || ""; dl = d && d.download_url || "";
     }
   } catch (e) { if (id === "xai") return freePreview(env, ip, g.prompt, ...(AR[ar] || AR["9:16"]), "xAI unreachable", "video"); return { err: "provider unreachable", status: 502, provider: id }; }
@@ -760,8 +798,9 @@ async function grokStudio(b, env, ip, key) {
   let ref = String(b.imageUrl || "");
   if (ref && !(REF_DATA_RE.test(ref) && ref.length <= REF_MAX) && !/^https:\/\/[^\s"']{8,2000}$/.test(ref)) return { ok: false, code: "bad_ref", error: "Reference image must be a JPG/PNG under ~2 MB (the page shrinks it to 1024 px automatically) — re-upload it." };
   if (key === "grok-imagine-video-ref" && !ref) return { ok: false, code: "needs_ref", error: "Grok Imagine Video (from reference) needs a reference image — upload one first." };
-  const g = await mediaPrompt(env, b.prompt, adult); if (g.err) return { ok: false, code: g.refused || "error", error: g.err, filter: !!g.refused };
+  const g = await mediaPrompt(env, b.prompt, adult, bodyNeg(b)); if (g.err) return { ok: false, code: g.refused || "error", error: g.err, filter: !!g.refused };
   if (!video) g.prompt = ngImg(b, g.prompt);
+  if (g.negative) g.prompt = grokAvoid(g.prompt, g.negative);
   if (ref) { const sc = await refScreen(env, ref); if (sc.err) return { ok: false, code: sc.refused, error: sc.err, filter: true }; }
   const [w, h] = STUDIO_AR[b.aspectRatio] || STUDIO_AR["9:16"];
   const hdr = { Authorization: "Bearer " + env.XAI_API_KEY, "Content-Type": "application/json" };
@@ -810,14 +849,14 @@ async function veniceStudio(b, env, ip, key) {
   const [kind, prov] = V, aspect = VEN_AR[b.aspectRatio] || b.aspectRatio;
   const fail = (o) => ({ ok: false, code: o.capped ? "capped" : o.refused || o.needs_credit && "needs_credit" || o.needs_ref && "needs_ref" || "error", error: o.err, filter: !!o.refused });
   if (kind === "image") {
-    const o = await genImage({ provider: prov, prompt: b.prompt, aspect, nongeneric: b.nongeneric, ng_last: b.ng_last }, env, true, ip);
+    const o = await genImage({ provider: prov, prompt: b.prompt, aspect, nongeneric: b.nongeneric, ng_last: b.ng_last, negative_prompt: b.negative_prompt || b.negativePrompt }, env, true, ip);
     if (o.err) return fail(o);
     return { ok: true, kind: "image", url: o.url, imageUrl: o.url, model: o.engine, provider: prov, engine: o.engine, prompt: o.prompt, cost: o.cost,
       notice: b.imageUrl ? "Venice " + IMAGE_PROVIDERS[prov].model + " is text-to-image — your reference photo wasn't used." : "" };
   }
   const P = VIDEO_PROVIDERS[prov];
   if (kind === "i2v" && !b.imageUrl) return { ok: false, code: "needs_ref", error: P.label + " needs a reference image — upload one first." };
-  const o = await genVideo({ provider: prov, prompt: b.prompt, duration: b.duration || 5, resolution: Object.keys(P.perSec)[0], aspect, image_url: kind === "i2v" ? b.imageUrl : "" }, env, true, ip);
+  const o = await genVideo({ provider: prov, prompt: b.prompt, duration: b.duration || 5, resolution: Object.keys(P.perSec)[0], aspect, image_url: kind === "i2v" ? b.imageUrl : "", negative_prompt: b.negative_prompt || b.negativePrompt }, env, true, ip);
   if (o.err) return fail(o);
   return { ok: true, kind: "video_job", job: o.job, download_url: o.download_url, provider: prov, model: P.label, engine: o.engine, prompt: o.prompt, aspect: o.aspect, adult: true, cost: o.cost,
     notice: kind === "video" && b.imageUrl ? "Text → Video ignores the reference photo — use the Image → Video tab to animate it." : "" };
@@ -829,7 +868,7 @@ async function studioRender(b, env, ip) {
   if (mode !== "image") return { ok: false, code: "needs_credit", error: (mode === "upscale" ? "Upscaling" : "Video") + " models (" + key + ") need a funded fal.ai key (FAL_KEY). No free provider for this mode yet — use Image mode for a free preview.", status: 200 };
   if (/^lora-trainer|^civitai/.test(key)) return { ok: false, code: "needs_credit", error: "LoRA training/loading needs a funded fal.ai key (FAL_KEY).", status: 200 };
   const adult = false; // panel has no 18+ toggle: always the safe path (safety checker on, tasteful)
-  const g = await mediaPrompt(env, b.prompt, adult); if (g.err) return { ok: false, code: g.refused || "error", error: g.err, filter: !!g.refused, status: 200 };
+  const g = await mediaPrompt(env, b.prompt, adult, bodyNeg(b)); if (g.err) return { ok: false, code: g.refused || "error", error: g.err, filter: !!g.refused, status: 200 };
   const [w, h] = STUDIO_AR[b.aspectRatio] || STUDIO_AR["1:1"];
   let why = "";
   const F = STUDIO_FAL[key];
@@ -841,7 +880,7 @@ async function studioRender(b, env, ip) {
       try {
         const body = Object.assign({ prompt: g.prompt, image_size: { width: w, height: h }, num_images: 1, enable_safety_checker: true }, F[2] || {},
           b.imageUrl ? { image_url: String(b.imageUrl), strength: Number(b.strength) || 0.72 } : {}, b.loraUrl && /lora/.test(key) ? { loras: [{ path: String(b.loraUrl), scale: Number(b.loraScale) || 1 }] } : {},
-          b.negativePrompt && /sdxl/.test(key) ? { negative_prompt: String(b.negativePrompt).slice(0, 500) } : {});
+          (b.negativePrompt || g.negative) ? { negative_prompt: String(b.negativePrompt || g.negative).slice(0, 1200) } : {});
         const r = await fetch("https://fal.run/" + F[0], { method: "POST", headers: { Authorization: "Key " + env.FAL_KEY, "Content-Type": "application/json" }, body: JSON.stringify(body) });
         const d = await r.json().catch(() => null);
         const url = d && d.images && d.images[0] && d.images[0].url || "";

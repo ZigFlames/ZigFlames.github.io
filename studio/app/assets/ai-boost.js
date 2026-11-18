@@ -1,4 +1,4 @@
-/* Zig's Prompt Machine — ✨ AI Boost (v20261113a)
+/* Zig's Prompt Machine — ✨ AI Boost (v20261118a)
    window.PMAI.call(action, body, opts) -> Promise<json>  (zigflames-ai worker; endpoint override: localStorage pm_ai_endpoint / window.PM_AI_ENDPOINT)
    window.PMBoost.mount(el, kind, apiRef) / unmount(el) / uniqAI(prompt)
    kinds: studio · remix · expand · vocab · dance · looplab
@@ -34,6 +34,15 @@
     var payload = Object.assign({ action: action }, body || {});
     // 🔥 Non-Generic · 2027 switch (shared, default ON): sent with every Grok prompt / Remix / image call unless the caller set it.
     if (NG_ACTIONS[action] && payload.nongeneric === undefined && window.PMNonGeneric) { payload.nongeneric = window.PMNonGeneric.on(); payload.ng_last = window.PMNonGeneric.last(); }
+    // Platform Looks Negative Prompt add-on: strip "Negative prompt:" / --no / Avoid from the positive text
+    // (otherwise the worker refuses safety words like teen / child / real person) and pass negativePrompt through.
+    if ((action === "image" || action === "video" || action === "studio_render") && window.PMNegatives && typeof window.PMNegatives.pack === "function") {
+      try {
+        var packed = window.PMNegatives.pack(payload.prompt, payload.negativePrompt || payload.negative_prompt);
+        if (packed.prompt != null) payload.prompt = packed.prompt;
+        if (packed.negative) payload.negativePrompt = packed.negative;
+      } catch (e) {}
+    }
     return fetch(endpoint(), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), signal: ctl ? ctl.signal : undefined })
       .then(function (r) {
         clearTimeout(tm);
@@ -179,7 +188,7 @@
     (kids || []).forEach(function (c) { if (c == null || c === false) return; e.appendChild(typeof c === "string" ? document.createTextNode(c) : c); });
     return e;
   }
-  function copy(t, api) { try { navigator.clipboard.writeText(t); } catch (e) {} toast(api, "Copied", String(t).slice(0, 80)); }
+  function copy(t, api) { try { if (window.PMNegatives && window.PMNegatives.withBlock) t = window.PMNegatives.withBlock(t); } catch (eN) {} try { navigator.clipboard.writeText(t); } catch (e) {} toast(api, "Copied", String(t).slice(0, 80)); }
   function toast(api, t, d) { try { api.current.toast && api.current.toast(t, d); } catch (e) {} }
   function adult(api) { return !!(api.current && api.current.adult); }
   function mode(api) { return adult(api) ? "18+" : "sfw"; }
@@ -562,10 +571,11 @@
       var p = ta.value.trim() || (api.current.getPrompt && api.current.getPrompt()) || ""; if (!p.trim()) return toast(api, "Type a prompt first"); ta.value = p;
       busy(go, true, kind === "image" ? "Generating…" : "Starting…");
       var body = { prompt: p, provider: sel.value, aspect: ar.value, mode: mode(api) }; if (kind === "video") { body.duration = +dur.value; body.resolution = res.value; }
+      try { if (window.PMNegatives && window.PMNegatives.text) { body.negative_prompt = window.PMNegatives.text(); body.negativePrompt = body.negative_prompt; } } catch (eN) {}
       // Grok + reference photo -> the worker's Grok Imagine edit / reference->video path (studio_render), never a text-only provider.
       var ref = refOk() && useRef.checked ? loadRef() : "";
       var vmodel = sel.value === "xai" ? "grok-imagine-video-ref" : sel.value === "venice" ? "venice-wan-i2v" : "venice-grok-i2v";
-      var req = ref ? shrinkRef(ref).then(function (u) { return call("studio_render", { model: kind === "image" ? "grok-imagine" : vmodel, mode: kind === "image" ? "image" : "i2v", duration: kind === "video" ? +dur.value : undefined, prompt: p, imageUrl: u, aspectRatio: ar.value, contentMode: mode(api) }, { timeout: 120000 }); }).then(function (j) {
+      var req = ref ? shrinkRef(ref).then(function (u) { var _sr = { model: kind === "image" ? "grok-imagine" : vmodel, mode: kind === "image" ? "image" : "i2v", duration: kind === "video" ? +dur.value : undefined, prompt: p, imageUrl: u, aspectRatio: ar.value, contentMode: mode(api) }; try { if (window.PMNegatives && window.PMNegatives.text) { _sr.negative_prompt = window.PMNegatives.text(); _sr.negativePrompt = _sr.negative_prompt; } } catch (eN) {} return call("studio_render", _sr, { timeout: 120000 }); }).then(function (j) {
         if (j && j._status === 200 && j.ok === false) { j.error = j.error || "Grok refused"; j.refused = !!j.filter; j._status = 400; }
         if (j && j.kind === "video_job") { j.kind = "video"; j.engine = j.engine || "Grok Imagine Video (xAI)"; }
         if (j && j.ok && j.grok_refused) j.notice = j.notice || "Grok refused — made with Venice instead.";
