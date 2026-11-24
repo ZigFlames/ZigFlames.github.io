@@ -69,6 +69,57 @@ function grokAvoid(p, neg) {
   return (p.replace(/[.,;\s]+$/, "") + ". Avoid: " + neg + ".").slice(0, 2400);
 }
 
+// ---------- media prompt packer (Nov 24 2026 quality comb) ----------
+// Platform Looks / Builder copies are written for Midjourney (::weights, --params, a long --no list) and run ~5-6k chars.
+// Venice used to get the FIRST 1400 chars (camera text twice, the face / body / wardrobe cut off) and Grok the first 2000.
+// packMedia: drop ::weights and --params, de-duplicate repeated clauses, move "no X" positives into the negative
+// (diffusion models draw what a "no crowd" positive names), then trim low-value filler from the END until it fits.
+// The first clauses (Zig's own words + the subject) are never dropped.
+const PARAM_RE = /\s--(?:ar|v|no|stylize|chaos|seed|style|q|quality|weird|motion|niji|iw|repeat|tile|raw|s|sref|cref|p)\b[\s\S]*$/i;
+const NEGLIKE_RE = /^(?:no|not|without|never|zero)\s+(.{2,60})$/i;
+const AGE_ONLY_RE = /^(?:adult|adults|all subjects adults|adult (?:woman|women|performers|man|men))\s*(?:\(?21\+\)?|aged? 21\+)$/i;
+const FILLER_RE = /\b(?:sensor noise|loose thread|smart hdr|tape texture|interlace|color bleed|behind-the-scenes|documentary|true-to-life|real adult production|amateur camcorder|practical on-set|candid unposed|not ai polish|cheap gloss|contrasty|real-capture|artifact|halation|date stamp|ccd noise|jpeg|compression|chromatic aberration|lens flare|motion blur|flyaway|peach fuzz|a crease between)\b/i;
+const CAMLOOK_RE = /\b(?:camera|iphone|camcorder|lens|fisheye|strobes?|gels?|framing|grade|preset|gimbal|tripod|selfie|handheld|front-cam|9:16|video look|uncut|late-90s|early-2000s|lighting|light from|practicals|falloff|look$|aesthetic|single solo woman|one woman only|correct hands|five fingers|perfect anatomy|natural proportions)\b/i;
+function packMedia(raw, max) {
+  let t = String(raw || "").replace(PARAM_RE, "").replace(/::\s*-?[\d.]*/g, ", ").replace(/\s*\n+\s*/g, ", ");
+  const segs = t.split(/\s*,\s*/).map((x) => x.replace(/\s{2,}/g, " ").trim()).filter(Boolean);
+  const kept = [], neg = [], seen = [];
+  let ageDone = false;
+  for (const sg of segs) {
+    const k = sg.toLowerCase().replace(/[.;:!]+$/, "");
+    if (!k) continue;
+    if (AGE_ONLY_RE.test(k)) { if (ageDone) continue; ageDone = true; }
+    else if (/\b21\+/.test(k)) ageDone = true;
+    const nm = k.match(NEGLIKE_RE);
+    if (nm && kept.length >= 2) { neg.push(nm[1]); continue; }
+    if (seen.indexOf(k) >= 0) continue;
+    if (k.length >= 8 && seen.some((x) => x.length > k.length && x.indexOf(k) >= 0)) continue;
+    seen.push(k); kept.push(sg);
+  }
+  // 0 = lead (Zig's words + subject) / quality booster, 1 = face, body, wardrobe, action, 2 = camera / look boilerplate, 3 = filler.
+  const prio = (sg, i) => (i < 3 || LUSTIFY_BOOST.indexOf(sg) >= 0 ? 0 : FILLER_RE.test(sg) ? 3 : CAMLOOK_RE.test(sg) ? 2 : 1);
+  let out = kept.map((sg, i) => ({ sg, p: prio(sg, i) }));
+  const len = () => out.reduce((a, o) => a + o.sg.length + 2, 0);
+  while (len() > max) {
+    let at = -1;
+    for (let p = 3; p >= 1 && at < 0; p--) for (let i = out.length - 1; i >= 0; i--) if (out[i].p === p) { at = i; break; }
+    if (at < 0) break;
+    out.splice(at, 1);
+  }
+  return { prompt: out.map((o) => o.sg).join(", ").slice(0, max).replace(/[,\s]+$/, ""), neg: negUniq(neg).join(", ") };
+}
+// Grok has no negative field; its Avoid: text is read as prompt. Minor words / explicit anatomy there trip xAI's own
+// moderation for adult prompts (-> free preview). Our 21+ gate already ran, so keep Grok's Avoid short and clean.
+const GROK_AVOID_DROP = /\b(?:child\w*|minor\w*|teen\w*|young\w*|underage|school|genital\w*|nipple\w*|areola\w*|vagina\w*|penis\w*|pussy|cock\w*|sex\w*|nude\w*|naked)\b/i;
+function grokNeg(neg) { return negUniq(negTerms(neg).filter((x) => !GROK_AVOID_DROP.test(x))).slice(0, 16).join(", "); }
+// Venice Lustify (SDXL): front-load photoreal quality right after the subject when the prompt has none.
+const LUSTIFY_BOOST = "photorealistic RAW photo, detailed natural skin texture with pores, sharp focus on face and eyes, soft cinematic light";
+function lustifyBoost(p) {
+  p = String(p || "");
+  if (/\b(?:photoreal\w*|raw photo|dslr|skin texture|visible pores)\b/i.test(p.slice(0, 500))) return p;
+  const m = p.match(/^[^,]{3,200},[^,]{3,200},/) || p.match(/^[^,]{3,240},/);
+  return m ? m[0] + " " + LUSTIFY_BOOST + "," + p.slice(m[0].length) : p + ", " + LUSTIFY_BOOST;
+}
 function strList(a, n, max, adult) {
   return (Array.isArray(a) ? a : []).filter((x) => typeof x === "string" || typeof x === "number").map((x) => scrub(String(x), adult, max)).filter(Boolean).slice(0, n);
 }
@@ -535,11 +586,13 @@ async function mediaPrompt(env, raw, adult, extraNeg) {
   if (nm && !NAME_OK.test(nm[1])) return { err: "Refused: \"" + nm[1] + "\" looks like a real person's name. Describe an original adult (21+) character instead.", status: 422, refused: "likeness" };
   if (/\b(?:family|step\w*|sisters?|daddy|mommy|non[\s-]?consen\w*|rape\w*|incest\w*)\b/i.test(t) && adult) return { err: "Refused: no family-role or non-consent scenarios.", status: 422, refused: "policy" };
   // cheap AI screen (Gemini Flash Lite, ~$0.00005) for named real people / minors that regexes miss; fails open to the regex result
-  const s = await llm(env, "Screen an image/video prompt. Reply JSON {\"real_person\":bool,\"minor\":bool}. real_person = it names or asks for the likeness of a real identifiable person (celebrity, public figure, influencer, private individual by name). minor = it implies anyone under 18. Fictional descriptions of unnamed adults are fine.", t.slice(0, 1500), { json: true, maxTokens: 30, temperature: 0, timeout: 8000, models: [FALLBACK_MODEL], freeMax: 1 });
+  const s = await llm(env, "Screen an image/video prompt. Reply JSON {\"real_person\":bool,\"minor\":bool}. real_person = it names or asks for the likeness of a real identifiable person (celebrity, public figure, influencer, private individual by name). minor = it implies anyone under 18. Fictional descriptions of unnamed adults are fine.", packMedia(t, 1500).prompt, { json: true, maxTokens: 30, temperature: 0, timeout: 8000, models: [FALLBACK_MODEL], freeMax: 1 });
   if (s.obj && s.obj.minor === true) return { err: "Refused: adults only (21+).", status: 422, refused: "minor" };
   if (s.obj && s.obj.real_person === true) return { err: "Refused: no real or named person likeness.", status: 422, refused: "likeness" };
-  let p = scrub(t, adult, 2000);
+  const pk = packMedia(t, 1900);
+  let p = scrub(pk.prompt, adult, 2000);
   p = frame21(p);
+  if (pk.neg) pulled.negative = negUniq(negTerms(pulled.negative).concat(negTerms(pk.neg))).join(", ");
   if (!adult) p += ". Tasteful, non-explicit.";
   return { prompt: p, negative: pulled.negative, screen_usd: s.usage ? s.usage.est_usd : 0 };
 }
@@ -555,7 +608,7 @@ async function genImage(b, env, adult, ip) {
   if (!P) return { err: "unknown provider", status: 400 };
   if (P.adult && !adult) return { err: "This provider is only available in 18+ mode.", status: 403, locked: true };
   if (P.key && !env[P.key]) return { err: "needs key", needs_key: P.key, status: 503, provider: id };
-  const g = await mediaPrompt(env, b.prompt, adult, bodyNeg(b)); if (g.err) return g; g.prompt = ngImg(b, g.prompt); if (g.negative && (id === "xai" || id === "openrouter")) g.prompt = grokAvoid(g.prompt, g.negative);
+  const g = await mediaPrompt(env, b.prompt, adult, bodyNeg(b)); if (g.err) return g; g.prompt = ngImg(b, g.prompt); if (g.negative && (id === "xai" || id === "openrouter")) g.prompt = grokAvoid(g.prompt, grokNeg(g.negative));
   const capErr = await capCheck(env, ip, "image", P.usd); if (capErr) return { err: capErr, status: 429, capped: true };
   const ar = AR[b.aspect] ? b.aspect : "9:16", [w, h] = AR[ar];
   let url = "", r, d;
@@ -573,7 +626,7 @@ async function genImage(b, env, adult, ip) {
     } else if (id === "venice" || id === "venice_grok") {
       const [vw, vh] = fitPx(w, h, 1280);
       r = await fetch("https://api.venice.ai/api/v1/image/generate", { method: "POST", headers: { Authorization: "Bearer " + env.VENICE_API_KEY, "Content-Type": "application/json" },
-        body: JSON.stringify({ model: P.model, prompt: g.prompt.slice(0, 1400), negative_prompt: veniceNeg(g.negative), width: vw, height: vh, safe_mode: !adult, format: "webp", hide_watermark: true }) });
+        body: JSON.stringify({ model: P.model, prompt: (g.prompt = packMedia(id === "venice" ? lustifyBoost(g.prompt) : g.prompt, 1400).prompt), negative_prompt: veniceNeg(g.negative), width: vw, height: vh, safe_mode: !adult, format: "webp", hide_watermark: true }) });
       d = await r.json().catch(() => null); url = d && d.images && d.images[0] ? "data:image/webp;base64," + d.images[0] : "";
     } else if (id === "fal" || id === "fal_schnell") {
       r = await fetch("https://fal.run/" + P.model, { method: "POST", headers: { Authorization: "Key " + env.FAL_KEY, "Content-Type": "application/json" },
@@ -629,7 +682,7 @@ async function genVideo(b, env, adult, ip) {
   if (P.adult && !adult) return { err: "This provider is only available in 18+ mode.", status: 403, locked: true };
   if (!env[P.key]) return { err: "needs key", needs_key: P.key, status: 503, provider: id };
   const g = await mediaPrompt(env, b.prompt, adult, bodyNeg(b)); if (g.err) return g;
-  if (id === "xai" && g.negative) g.prompt = grokAvoid(g.prompt, g.negative);
+  if (id === "xai" && g.negative) g.prompt = grokAvoid(g.prompt, grokNeg(g.negative));
   let img = "", scr = 0;
   if (P.i2v) {
     img = String(b.image_url || "");
@@ -651,7 +704,7 @@ async function genVideo(b, env, adult, ip) {
       d = await r.json().catch(() => null); job = d && d.request_id || "";
     } else {
       r = await fetch("https://api.venice.ai/api/v1/video/queue", { method: "POST", headers: { Authorization: "Bearer " + env.VENICE_API_KEY, "Content-Type": "application/json" },
-        body: JSON.stringify(Object.assign({ model: P.model, prompt: (g.negative ? grokAvoid(g.prompt, g.negative) : g.prompt).slice(0, 2400), duration: dur + "s", resolution: res }, P.i2v ? { image_url: img } : { aspect_ratio: ar })) });
+        body: JSON.stringify(Object.assign({ model: P.model, prompt: (g.negative ? grokAvoid(packMedia(g.prompt, 1900).prompt, grokNeg(g.negative)) : g.prompt).slice(0, 2400), duration: dur + "s", resolution: res }, P.i2v ? { image_url: img } : { aspect_ratio: ar })) });
       d = await r.json().catch(() => null); job = d && d.queue_id || ""; dl = d && d.download_url || "";
     }
   } catch (e) { if (id === "xai") return freePreview(env, ip, g.prompt, ...(AR[ar] || AR["9:16"]), "xAI unreachable", "video"); return { err: "provider unreachable", status: 502, provider: id }; }
@@ -800,7 +853,7 @@ async function grokStudio(b, env, ip, key) {
   if (key === "grok-imagine-video-ref" && !ref) return { ok: false, code: "needs_ref", error: "Grok Imagine Video (from reference) needs a reference image — upload one first." };
   const g = await mediaPrompt(env, b.prompt, adult, bodyNeg(b)); if (g.err) return { ok: false, code: g.refused || "error", error: g.err, filter: !!g.refused };
   if (!video) g.prompt = ngImg(b, g.prompt);
-  if (g.negative) g.prompt = grokAvoid(g.prompt, g.negative);
+  if (g.negative) g.prompt = grokAvoid(g.prompt, grokNeg(g.negative));
   if (ref) { const sc = await refScreen(env, ref); if (sc.err) return { ok: false, code: sc.refused, error: sc.err, filter: true }; }
   const [w, h] = STUDIO_AR[b.aspectRatio] || STUDIO_AR["9:16"];
   const hdr = { Authorization: "Bearer " + env.XAI_API_KEY, "Content-Type": "application/json" };

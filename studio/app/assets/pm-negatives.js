@@ -1,11 +1,11 @@
-/* Negative Prompt add-on (v20261118a) — Porn Tags · XXX / Porn Tag Library, Platform Looks, Prompt Output.
+/* Negative Prompt add-on (v20261124a) — Porn Tags · XXX / Porn Tag Library, Platform Looks, Prompt Output.
  * Free, on-device. Zig's own words always override chip defaults.
  * Locked safety group cannot be switched off: adults 21+ (prefer 25+), never "teen" in positives.
  * Wired into generate: Venice negative_prompt, Grok Avoid: (after the 21+ screen). Copy gets a Negative prompt line.
  */
 (function () {
   "use strict";
-  var V = "20261118a";
+  var V = "20261124a";
   var KEY = "pm.looks.neg.v1";
   var CUSTOM_MAX = 1500;
   var SAFETY = [
@@ -103,8 +103,14 @@
     } catch (e) {}
     return [];
   }
+  // Face Lift hooks: Pro Shoot adds anti-grain / anti-flash negatives; a crowd scene (Runway Strut) drops the anti-crowd chips.
+  var CROWD_NEG = /\b(crowd|background people|audience|spectators|onlookers|bystanders|extra people)\b/i;
+  function faceLiftNeg() { try { return (window.PMFaceLift && window.PMFaceLift.negExtra()) || []; } catch (e) { return []; } }
+  function crowdOk() { try { return !!(window.PMFaceLift && window.PMFaceLift.allowCrowd()); } catch (e) { return false; } }
   function text() {
-    return uniq(splitTerms(S.custom).concat(SAFETY).concat(selectedTerms()).concat(qualityNeg())).join(", ");
+    var own = splitTerms(S.custom), list = selectedTerms().concat(qualityNeg(), faceLiftNeg());
+    if (crowdOk()) list = list.filter(function (t) { return !CROWD_NEG.test(t); });
+    return uniq(own.concat(SAFETY).concat(list)).join(", ");
   }
   function applyPreset(id) {
     var p = PRESETS.filter(function (x) { return x.id === id; })[0];
@@ -171,7 +177,8 @@
     }
     if (/\bNegative\s*prompt:/i.test(s)) return s.replace(/(^|\n)\s*Negative\s*prompt:\s*[\s\S]*$/i, "\n" + n);
     if (!s.trim()) return n;
-    if (s.length < 40 && s.indexOf(",") < 0 && !/PROMPT:/i.test(s)) return s;
+    // Don't hitch a ride on short copies (hashtags, labels, toasts).
+    if (s.length < 80 && !/\b(adult 21\+|Negative prompt:|--ar\b|--no\b|PROMPT:)/i.test(s)) return s;
     if (/^https?:\/\//i.test(s.trim()) || /^\s*[\{\[]/.test(s)) return s;
     return s + "\n" + n;
   }
@@ -363,7 +370,8 @@
           }
         }
       } catch (e) {}
-      return orig.apply(this, arguments);
+      // "use strict": arguments[] does NOT follow the reassigned init, so pass init explicitly (the negative used to be dropped here).
+      return init === undefined ? orig.call(this, input) : orig.call(this, input, init);
     };
   }
   function hookClipboard() {

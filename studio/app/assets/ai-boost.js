@@ -36,6 +36,10 @@
     if (NG_ACTIONS[action] && payload.nongeneric === undefined && window.PMNonGeneric) { payload.nongeneric = window.PMNonGeneric.on(); payload.ng_last = window.PMNonGeneric.last(); }
     // Platform Looks Negative Prompt add-on: strip "Negative prompt:" / --no / Avoid from the positive text
     // (otherwise the worker refuses safety words like teen / child / real person) and pass negativePrompt through.
+    // Face Lift (free): face dice + beauty toggles + Pro Shoot Override, inserted after the subject; typed words win; no-op when off / already applied.
+    if ((action === "image" || action === "video" || action === "studio_render") && window.PMFaceLift && typeof window.PMFaceLift.apply === "function" && typeof payload.prompt === "string") {
+      try { payload.prompt = window.PMFaceLift.apply(payload.prompt, { video: action === "video" || (action === "studio_render" && payload.mode && payload.mode !== "image") }); } catch (eF) {}
+    }
     if ((action === "image" || action === "video" || action === "studio_render") && window.PMNegatives && typeof window.PMNegatives.pack === "function") {
       try {
         var packed = window.PMNegatives.pack(payload.prompt, payload.negativePrompt || payload.negative_prompt);
@@ -188,7 +192,7 @@
     (kids || []).forEach(function (c) { if (c == null || c === false) return; e.appendChild(typeof c === "string" ? document.createTextNode(c) : c); });
     return e;
   }
-  function copy(t, api) { try { if (window.PMNegatives && window.PMNegatives.withBlock) t = window.PMNegatives.withBlock(t); } catch (eN) {} try { navigator.clipboard.writeText(t); } catch (e) {} toast(api, "Copied", String(t).slice(0, 80)); }
+  function copy(t, api) { try { if (String(t).length > 80 && window.PMFaceLift && window.PMFaceLift.apply) t = window.PMFaceLift.apply(t); } catch (eF) {} try { if (window.PMNegatives && window.PMNegatives.withBlock) t = window.PMNegatives.withBlock(t); } catch (eN) {} try { navigator.clipboard.writeText(t); } catch (e) {} toast(api, "Copied", String(t).slice(0, 80)); }
   function toast(api, t, d) { try { api.current.toast && api.current.toast(t, d); } catch (e) {} }
   function adult(api) { return !!(api.current && api.current.adult); }
   function mode(api) { return adult(api) ? "18+" : "sfw"; }

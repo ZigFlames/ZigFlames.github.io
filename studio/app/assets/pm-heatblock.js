@@ -1,4 +1,4 @@
-/* Dance / Twerk / Hip-Hop Heat Block (v20261106a)
+/* Dance / Twerk / Hip-Hop Heat Block (v20261124a: Pro Shoot Override aware)
  * One shared block that every prompt path (Builder, Remix, Platform Looks) appends when the prompt
  * is dance / twerk / hip-hop themed. Adult tiers (NSFW / XXX, or the Builder's 18+ toggle with the
  * age check) get the full heat wording; every other tier gets a toned-down, clothed version.
@@ -11,7 +11,7 @@
  */
 (function () {
   "use strict";
-  var V = "20261106a";
+  var V = "20261124a";
   var DANCE_RE = /\b(twerk\w*|hip[\s-]?hop\w*|dance(?:s|rs?|hall)?|dancing|choreo\w*|perreo|reggaeton|krump\w*|booty[\s-]?(?:shak\w*|bounc\w*|pop\w*|clap\w*)|bounce[\s-]music|video[\s-]vixens?|tiktok[\s-]trends?|dance[\s-]?trends?|club[\s-]bounce|hip[\s-]roll\w*|body[\s-]roll\w*)\b/i;
 
   var ADULT = {
@@ -38,6 +38,8 @@
   function detect() { for (var i = 0; i < arguments.length; i++) { var a = arguments[i]; if (a != null && DANCE_RE.test(String(a))) return true; } return false; }
   function ctxAdult() { try { return !!(window.PMCtx && window.PMCtx.read().adult); } catch (e) { return false; } }
 
+  // Face Lift's Pro Shoot Override (when ON) replaces the film-grain / direct-flash default camera; Zig's own camera picks still win.
+  function proCam(o) { try { return window.PMFaceLift && window.PMFaceLift.proOn() ? window.PMFaceLift.proText(o.user || "", !!o.video) : ""; } catch (e) { return ""; } }
   // o: { adult, camPicked, lightPicked, bodyPicked, men, people }
   function blocks(o) {
     o = o || {};
@@ -51,7 +53,7 @@
       adult: !!o.adult,
       subject: o.bodyPicked ? P.subjectNoBody : P.subject,
       heat: P.heat,
-      camera: o.camPicked ? "" : (o.lightPicked ? CAMERA_NO_LIGHT : CAMERA),
+      camera: o.camPicked ? "" : proCam(o) || (o.lightPicked ? CAMERA_NO_LIGHT : CAMERA),
       limits: limits,
       avoid: P.avoid.slice()
     };
@@ -70,6 +72,7 @@
     var s = String(prompt || "");
     if (!o.force && !detect(s, o.idea, o.extra)) return s;
     if (has(s, MARK)) return s;   // already applied
+    if (o.user == null) o.user = [o.idea, o.extra].filter(Boolean).join(" ");
     var b = blocks(o), k = s.search(/\s--(?:ar|v|no|stylize|chaos|seed|style|q|quality|weird|motion|niji|iw|repeat|tile|raw|s)\b/), body = k >= 0 ? s.slice(0, k) : s, params = k >= 0 ? s.slice(k) : "";
     var add = adds(b).filter(function (x) { return !has(body, x); });
     var prose = /\.\s*$/.test(body.trim()) && /\.\s+[A-Z]/.test(body);

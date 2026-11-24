@@ -5,7 +5,7 @@
  */
 (function () {
   "use strict";
-  var V = "20261118a";
+  var V = "20261124a";
   var STORE = "pm.looks.v1";
   var FALLBACK_P = 0.25; // variety.json rule: fall back to shared pools on a 25% chance
 
@@ -44,9 +44,13 @@
   var OUTFIT_RE = /((?:[\w'\u2019&-]+\s+){0,2})(uniforms?|dress(?:es)?|outfits?|shirts?|t-shirts?|tees?|blouses?|jeans|denim|lingerie|bikinis?|suits?|costumes?|hoodies?|skirts?|aprons?|scrubs|overalls|jumpsuits?|leggings|shorts|sweaters?|jackets?|coats?|robes?|gowns?|corsets?|bodysuits?|swimsuits?|tracksuits?|pajamas?|onesies?|jerseys?|kimonos?|saris?|tops?|blazers?|vests?|leotards?|catsuits?|cosplay)\b/i;
   function ideaOutfit(idea) { return OUTFIT_RE.test(String(idea || "")) || garmentsOf(idea).length > 0; }
   function outfitPhrase(idea) { var m = String(idea || "").match(OUTFIT_RE); return m ? (m[1] + m[2]).trim() : ""; }
+  // "leather couch", "lace curtains", "bare wall": materials on furniture / sets are not outfits (they used to become "wearing nothing but a leather").
+  var NOT_WORN_RE = /^(latex|pvc|leather|lace|sheer|mesh|bare|towel|robe|apron|harness|boots)$/i;
+  var FURNITURE_RE = /^[\s-]+(couch|sofa|chair|armchair|seats?|bed|sheets?|bench|booth|car|interior|walls?|floors?|curtains?|rug|pillows?|headboard|table|recliner|ottoman|stool|swing|backdrop|room|bag|whip|belt|collar|gloves|rack|cuffs|straps?)\b/i;
   function garmentsOf(idea) {
     var out = []; GARMENT_RE.lastIndex = 0; var m;
-    while ((m = GARMENT_RE.exec(String(idea || "")))) { if (out.map(function (x) { return x.toLowerCase(); }).indexOf(m[0].toLowerCase()) < 0) out.push(m[0]); }
+    var src = String(idea || "");
+    while ((m = GARMENT_RE.exec(src))) { if (NOT_WORN_RE.test(m[0]) && FURNITURE_RE.test(src.slice(m.index + m[0].length, m.index + m[0].length + 24))) continue; if (out.map(function (x) { return x.toLowerCase(); }).indexOf(m[0].toLowerCase()) < 0) out.push(m[0]); }
     GARMENT_RE.lastIndex = 0; return out;
   }
   // Keep the idea out of the params: no "::" weights or "--flags" typed by the user.
@@ -2001,6 +2005,7 @@
     freshCast(look, cast);
     toneCast(look, cast);
     faceCast(look, cast);
+    try { if (window.PMFaceLift && window.PMFaceLift.castHook && styleOf(look) !== "rural") window.PMFaceLift.castHook(cast, S._ideaNow); } catch (eFL) {}   // Face Lift dice (Zig's eye pick below still wins)
     eyeCast(look, cast);
     S.last = cast[0]; S._cast = cast;
     return cast;
@@ -2222,7 +2227,9 @@
   function compose(res) {
     var ex = res.noExtra ? { words: [], tags: [] } : parseExtra(extraGet(), res);
     var body = res.body || "";
-    if (ex.words.length) body = body.replace(/[\s,]+$/, "") + (body ? ", " : "") + ex.words.join(", ");
+    // Zig's own typed words lead the prompt (they used to trail ~5,000 chars of look text and got cut off on generate).
+    if (ex.words.length) body = ex.words.join(", ") + (body ? ", " : "") + body.replace(/^[\s,]+/, "");
+    try { if (window.PMFaceLift && window.PMFaceLift.lookBody) body = window.PMFaceLift.lookBody(body, [res.idea || S._ideaNow || S.idea || ""].concat(ex.words).join(", "), res.tab === "video"); } catch (eFL) {}
     var tags = (res.withTags && res.tags ? res.tags : []).concat(ex.tags);
     var params = res.params || "";
     try { if (window.PMNegatives && window.PMNegatives.mergeNo) params = window.PMNegatives.mergeNo(params); } catch (e) {}
@@ -2729,6 +2736,14 @@
       });
     }
 
+    if (window.PMFaceLift && typeof window.PMFaceLift.mount === "function") {
+      var flHost = h("div", { "data-pm": "look-facelift-host" });
+      P.appendChild(flHost);
+      var flSync = function () { var r = S.result; if (!r) return; r.text = compose(r); save(); if (R.result) R.result.textContent = r.text; try { S.api.current.setPrompt(r.text); } catch (e) {} };
+      window.PMFaceLift.mount(flHost, { onApply: doRemix,
+        hint: "Toggles, makeup, expression and Pro Shoot update this prompt right away. A new 🎲 face or ethnicity lock lands on the next Remix (tap Apply). Your typed idea always wins." });
+      if (!S._flHooked) { S._flHooked = true; window.addEventListener("pm-facelift-change", function () { try { flSync(); } catch (e) {} }); }
+    }
     if (S.result) {
       var res = S.result;
       P.appendChild(h("div", { cls: "pml-row", style: "margin-top:12px;justify-content:space-between" }, [
