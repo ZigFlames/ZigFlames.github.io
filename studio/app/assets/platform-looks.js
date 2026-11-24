@@ -5,7 +5,7 @@
  */
 (function () {
   "use strict";
-  var V = "20261124a";
+  var V = "20261124b";
   var STORE = "pm.looks.v1";
   var FALLBACK_P = 0.25; // variety.json rule: fall back to shared pools on a 25% chance
 
@@ -247,6 +247,13 @@
     return no ? no.replace(/[,\s]+$/, "") + ", " + BEAUTY_NO : "--no " + BEAUTY_NO;
   }
 
+  // Candid DNA venue line: outdoor ideas / venues never get "empty indoor venue" / "packed indoor venue" (Nov 24 2026).
+  var OUTDOOR_IDEA = /\b(roof ?tops?|beach\w*|pool(?:side)?|streets?|alleys?|alleyways?|parking lots?|backyards?|balcon\w+|patio|terrace|porch|forest|woods|desert|park|lake|riverside|river|farm|yacht|boat|garden|field|meadow|mountains?|outdoors?|outside|open air|island|jungle|waterfall|ocean|sea|shore|dock|pier|deck|golden hour|sunset|sunrise|sunlit)\b/i;
+  function dnaVenueLine(idea, venue) {
+    var t = String(idea || "") + " " + String(venue || ""), out = OUTDOOR_IDEA.test(t.replace(/\bindoor pool\b/gi, "")) && !/\bindoors?\b/i.test(String(idea || ""));
+    if (crowdOn()) return out ? "packed crowd, spectators and phones in soft background bokeh" : DNA.crowd;
+    return out ? "no spectators, no phones, no crowd, just her" : DNA.solo;
+  }
   // ---- Candid DNA (Beauty OFF, default): Zig's target look for every real-camera platform look -----------
   // Candid iPhone snapshot in a packed indoor venue, IG-model thicc body, adult woman 21+. Rendered (virtual) looks keep their own style.
   var DNA = {
@@ -861,9 +868,12 @@
     var t = (realLook(look) && noAiOn() ? NOAI_NO : []).concat(realPornActive(look) ? REALP_NO : []).concat(agOn() ? AG_NO : []).concat(uniqueOn() ? ["same face", "generic face", "cloned faces"] : []);
     return noConflict(t, body);
   }
+  // Enhanced-body wording (DNA body "fake tits", implants) and "natural real bodies" never ride in the same prompt.
+  var ENHANCED_RE = /\b(fake (?:tits|boobs|breasts)|implants?|enhanced (?:tits|boobs|breasts|chest)|surgically enhanced|bbl)\b/i;
+  function realBodies(block, text) { return ENHANCED_RE.test(text) ? block.replace(/natural real bodies/g, "real bodies") : block; }
   function realMJ(text, look) {
     text = myMixMJ(ideaSettingScrub(agMJ(ideaOutfitScrub(neonRoom(text, look, "mj")), look), look, "mj")); S._lastBody = text; if (!realLook(look)) return text;
-    var add = (noAiOn() ? [NOAI_MJ] : []).concat(realPornActive(look) ? [REALP_MJ] : []);
+    var add = (noAiOn() ? [NOAI_MJ] : []).concat(realPornActive(look) ? [realBodies(REALP_MJ, text)] : []);
     if (!add.length) return text;
     var m = text.match(/::[0-9.]+\s*$/);
     var out = m ? text.slice(0, m.index) + ", " + add.join(", ") + m[0] : text.replace(/[,\s]+$/, "") + ", " + add.join(", ");
@@ -871,7 +881,7 @@
   }
   function realVideo(text, look) {
     text = myMixVideo(ideaSettingScrub(agVideo(ideaOutfitScrub(neonRoom(text, look, "video")), look), look, "video")); S._lastBody = text;
-    var add = realLook(look) ? (noAiOn() ? [NOAI_VIDEO] : []).concat(realPornActive(look) ? [REALP_VIDEO] : []) : [];
+    var add = realLook(look) ? (noAiOn() ? [NOAI_VIDEO] : []).concat(realPornActive(look) ? [realBodies(REALP_VIDEO, text)] : []) : [];
     var no = realNoTerms(look, text + " " + add.join(" "));
     S._lastBody = text + " " + add.join(" ");   // positives only, so the --no params get the same terms as the Avoid line
     if (no.length) add.push("Avoid: " + no.join(", ") + ".");
@@ -2081,7 +2091,7 @@
       lean && dna ? "" : camLine(look, "mj"), // camera: platform gear or iPhone (DNA already says candid iPhone)
       head,                                   // mjPrompt without {idea}
       lean && !dna && !crowdOn() && CROWD_RE.test(r.venue || "") ? "" : fill(V2.venue, r),   // venue
-      dna ? (crowdOn() ? DNA.crowd : DNA.solo) : "",   // candid DNA: packed venue (Crowd on) or empty venue
+      dna ? dnaVenueLine(idea, r.venue) : "",   // candid DNA: packed venue (Crowd on) or empty venue
       heritage,                               // heritage/skin + unique face + face picks
       bodyTxt,                                // hair + build + heightFeel + ageBand (single person)
       styling,                                // wardrobe (idea first) + makeup + nails + tattoos
@@ -2156,7 +2166,7 @@
       stylingTxt = " Styling: " + styling + ".";
     }
     var ex = examplePhrase(look, idea);
-    var out = t + (ex ? " Style note: " + ex + "." : "") + " Setting: " + fill(V2.venue, r) + (dna ? ", " + (crowdOn() ? DNA.crowd : DNA.solo) : "") + ". " + lead + stylingTxt + " " +
+    var out = t + (ex ? " Style note: " + ex + "." : "") + " Setting: " + fill(V2.venue, r) + (dna ? ", " + dnaVenueLine(idea, r.venue) : "") + ". " + lead + stylingTxt + " " +
       "Aspect " + (dna ? "2:3" : look.aspect) + ", clip length " + (leanOn(look) && dna ? "10-20 s" : look.clipLength) + ", motion " + motionFor(look, idea) + ". adult 21+.";
     out = scrubProse(out).split(CLEAN_TOKEN).join(freshOn() ? "no skin patches" : CLEAN_SKIN_STYLE);
     if (!/adult 21\+/.test(out)) out += " adult 21+.";

@@ -1,4 +1,4 @@
-/* Face Lift + Pro Shoot Override add-on (v20261124a) — Platform Looks, Porn Tags · XXX / Porn Tag Library, Prompt Output,
+/* Face Lift + Pro Shoot Override add-on (v20261124b) — Platform Looks, Porn Tags · XXX / Porn Tag Library, Prompt Output,
  * Builder prompt, AI Studio generate. Free, on-device, no AI cost. Settings persist in localStorage (pm.facelift.v1).
  * Face Dice rolls a distinct adult face (25-40) and avoids the last few faces. Toggles add beauty/quality wording.
  * Pro Shoot Override (global): pro DSLR / telephoto / bokeh / bright diffused light / clean 4K, no film grain; it wins over
@@ -9,7 +9,7 @@
  */
 (function () {
   "use strict";
-  var V = "20261124a", KEY = "pm.facelift.v1", HIST_N = 8;
+  var V = "20261124b", KEY = "pm.facelift.v1", HIST_N = 8;
   function rnd() { try { var a = new Uint32Array(1); crypto.getRandomValues(a); return a[0] / 4294967296; } catch (e) { return Math.random(); } }
   function pick(a, avoid) { var p = (a || []).filter(function (x) { return !avoid || avoid.indexOf(x) < 0; }); if (!p.length) p = a || []; return p[Math.floor(rnd() * p.length)]; }
 
@@ -84,7 +84,7 @@
   var NO_CROWD_SEG = /\b(no (?:crowd|spectators|audience|onlookers|phones|bystanders|extra people|background (?:people|bystanders))|empty (?:indoor )?venue|just her|no photobomber)\b/i;
 
   var DEF = { on: true, dice: true, auto: true, sym: true, glow: true, smile: true, eyes: true, jaw: false, lips: false, lash: false, makeup: "natural", expr: "auto", eth: "rotate",
-    preset: "natural", pro: false, scene: "", face: null, hist: [] };
+    preset: "natural", pro: true, scene: "", face: null, hist: [] };   // Pro Shoot ON by default (Zig: all outputs get pro-shoot quality); the off switch is saved
   var S = JSON.parse(JSON.stringify(DEF));
   function load() {
     try { var j = JSON.parse(localStorage.getItem(KEY) || "null"); if (j && typeof j === "object") Object.keys(DEF).forEach(function (k) { if (j[k] !== undefined) S[k] = j[k]; }); } catch (e) {}
