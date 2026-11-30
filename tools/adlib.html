@@ -21,7 +21,7 @@
   <meta name="twitter:description" content="ZigFlames Ad-Lib Pad: drop or record ad-libs, auto-trim and normalize, then fire them from a pad over any beat. A free Zig Flame Studio browser tool.">
   <meta name="twitter:image" content="https://zigflames.com/assets/og/zigflames-og.jpg">
   <meta name="twitter:image:alt" content="ZigFlames (Zig Flames) at the mixing console in Zig Flame Studio, Elmont, NY">
-  <meta name="zf-build" content="adlib-20260927e" />
+  <meta name="zf-build" content="adlib-20261116a" />
   <link rel="icon" href="data:," />
   <style>
     :root {
@@ -176,7 +176,7 @@
   <script>
     const DB_NAME = 'zigflames-adlib-pad';
     const DB_STORE = 'pads';
-    const BUILD = '20260927e';
+    const BUILD = '20261116a';
     // Small, synchronous copy of everything except the audio (names, keys, order, file labels, master, mute).
     // localStorage writes finish instantly, so nothing typed is lost if the browser is closed mid-edit.
     // The audio itself lives in IndexedDB (same database as before; existing pads are never wiped).
@@ -605,9 +605,19 @@
       } else {
         pad.buffers = [processed];
         pad.labels = [label || 'Sample'];
+        // Loading a file names the pad after the ad-lib, on every pad (recordings keep the typed name).
+        const nm = padNameFromFile(label);
+        if (nm) { pad.name = nm; if (pad.nameInput) pad.nameInput.value = nm; }
         refreshPadVisual(pad, label);
       }
       await savePadMeta(pad);
+    }
+
+    function padNameFromFile(label) {
+      const s = String(label || '');
+      if (!s || /^Recording /.test(s)) return '';
+      const base = s.replace(/\.[a-z0-9]{1,5}$/i, '').replace(/[_]+/g, ' ').replace(/\s+/g, ' ').trim();
+      return base.slice(0, 80);
     }
 
     async function decodeFile(file) {
