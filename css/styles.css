@@ -453,6 +453,91 @@ a:hover {
   gap: 3.5rem;
 }
 
+/* Album shelf — all releases, Buy + Stream, phone and iPad first */
+.album-shelf {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 1.5rem;
+}
+@media (min-width: 640px) {
+  .album-shelf {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+@media (min-width: 1020px) {
+  .album-shelf {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
+.album-card {
+  display: grid;
+  gap: 1rem;
+  align-content: start;
+  padding: 1.2rem;
+  border: 1px solid var(--line);
+  background: var(--bg-card);
+  box-shadow: var(--shadow);
+}
+.album-card .cover {
+  max-width: none;
+}
+.album-meta .badge {
+  display: inline-block;
+  margin-bottom: 0.65rem;
+  padding: 0.2rem 0.55rem;
+  border: 1px solid var(--line-strong);
+  color: var(--gold);
+  font-size: 0.62rem;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+}
+.album-meta h3 {
+  margin: 0 0 0.35rem;
+  font-family: var(--serif);
+  font-size: clamp(1.45rem, 2.6vw, 1.9rem);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.15;
+}
+.album-card .listen-row {
+  margin-top: 0.15rem;
+}
+.album-card .listen-row .btn {
+  flex: 1 1 8.5rem;
+  justify-content: center;
+  text-align: center;
+}
+.album-tracks {
+  margin: 0.15rem 0 0;
+  border-top: 1px solid var(--line);
+  padding-top: 0.65rem;
+}
+.album-tracks summary {
+  cursor: pointer;
+  color: var(--gold);
+  font-size: 0.7rem;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  list-style: none;
+}
+.album-tracks summary::-webkit-details-marker {
+  display: none;
+}
+.album-tracks summary::after {
+  content: " +";
+}
+.album-tracks[open] summary::after {
+  content: " –";
+}
+.album-tracks .tracklist {
+  margin: 0.65rem 0 0;
+}
+.section#music > .section-inner > .inline-portrait {
+  max-width: 22rem;
+  margin: 2.5rem 0 0;
+}
+
+
 .release {
   display: grid;
   grid-template-columns: minmax(14rem, 22rem) 1fr;
@@ -827,6 +912,10 @@ a:hover {
     max-width: 22rem;
   }
 
+  .album-shelf .cover {
+    max-width: none;
+  }
+
   .nav-toggle {
     display: inline-block;
   }
@@ -867,10 +956,15 @@ html {
 }
 
 #music,
+#catalog,
+#shop,
+#listen,
 #about,
 #work,
 #contact,
-#top {
+#top,
+.album-card,
+.shop-card {
   scroll-margin-top: calc(var(--header-h) + 0.75rem);
 }
 
@@ -1478,5 +1572,14 @@ body.lightbox-open { overflow: hidden; }
   .pm-shot {
     margin-left: 0;
     margin-right: 0;
+  }
+}
+
+
+/* Shop is defined after the earlier mobile query, so this has to come last
+   or phones stay on two cramped columns. iPad (810px) keeps two columns. */
+@media (max-width: 700px) {
+  .shop-grid {
+    grid-template-columns: 1fr;
   }
 }

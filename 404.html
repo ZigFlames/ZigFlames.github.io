@@ -17,7 +17,7 @@
     (function () {
       var p = location.pathname.toLowerCase().replace(/\/+$/, "").split("/")[1] || "";
       var map = { shop: "shop", store: "shop", merch: "shop", buy: "shop",
-                  music: "listen", listen: "listen", "first-crush": "listen", firstcrush: "listen", stream: "listen",
+                  music: "music", listen: "listen", "first-crush": "listen", firstcrush: "listen", stream: "listen", catalog: "music", albums: "music", "corporate-affairs": "music", corporateaffairs: "music", "pain-management": "music", painmanagement: "music",
                   about: "about", bio: "about", contact: "contact", booking: "contact", book: "contact",
                   work: "work", home: "top", index: "top" };
       if (map.hasOwnProperty(p)) location.replace("/#" + map[p]);
